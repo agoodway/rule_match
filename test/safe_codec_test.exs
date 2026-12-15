@@ -13,6 +13,30 @@ defmodule RuleMatch.SafeCodecTest do
 
   defp doc(conditions), do: %{"rules" => [%{"id" => "ok", "conditions" => conditions}]}
 
+  test "decimal between bounds use numeric order during import, preparation and evaluation" do
+    range = %{"op" => "between", "field" => "price", "from" => "2.00", "to" => "10.00"}
+
+    for spec <- [:decimal, %{type: :decimal, required: true}] do
+      contract = %{inputs: %{"price" => spec}}
+      assert {:ok, snapshot} = decode(JSON.encode!(doc([range])), contract)
+      assert {:ok, plan} = RuleMatch.prepare(snapshot, contract)
+
+      for price <- ["2.0", "9.99", "10"] do
+        assert {:ok, %{winner_id: "ok"}} = RuleMatch.evaluate(plan, %{"price" => price})
+      end
+
+      assert {:ok, %{status: :no_match}} = RuleMatch.evaluate(plan, %{"price" => "10.01"})
+      assert {:ok, _} = load(doc([Map.delete(range, "from")]), contract)
+
+      for {low, high} <- [{"10.00", "2.00"}, {nil, "bad"}, {"bad", nil}] do
+        invalid = %{range | "from" => low, "to" => high}
+        assert {:error, [%{pointer: "/rules/0/conditions/0"}]} = load(doc([invalid]), contract)
+      end
+    end
+
+    assert {:error, _} = load(doc([range]), %{inputs: %{"price" => :string}})
+  end
+
   test "both inputs preserve arbitrary outcome and roster metadata without trusted decoding" do
     long = String.duplicate("k", 300)
     outcome = %{long => [%{"rule_id" => %{"priority" => false}}]}

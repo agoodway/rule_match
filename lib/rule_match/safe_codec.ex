@@ -297,7 +297,7 @@ defmodule RuleMatch.SafeCodec do
 
   # Only validated leaf shapes reach the native tuple decoder. Compound
   # children and regex cannot bypass the operator allowlist through it.
-  defp node(op, item, path, _) do
+  defp node(op, item, path, context) do
     errors =
       cond do
         op in ~w(eq neq has) ->
@@ -338,9 +338,12 @@ defmodule RuleMatch.SafeCodec do
             )
 
         op == "between" ->
+          inputs = context.contract.inputs
+          spec = if is_map(inputs), do: Map.get(inputs, item["field"])
+
           check(
             (Map.has_key?(item, "from") or Map.has_key?(item, "to")) and
-              RuleMatch.Comparison.interval?(item["from"], item["to"]),
+              RuleMatch.Comparison.interval?(item["from"], item["to"], spec),
             path
           )
 

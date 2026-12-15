@@ -86,6 +86,13 @@ defmodule RuleMatch.Comparison do
 
   def valid_timestamp?(value), do: timestamp_value(value) != :invalid
 
+  def interval?(from, to, %{type: type}), do: interval?(from, to, type)
+  def interval?(nil, nil, :decimal), do: true
+  def interval?(nil, to, :decimal), do: match?({:ok, _}, decimal(to))
+  def interval?(from, nil, :decimal), do: match?({:ok, _}, decimal(from))
+  def interval?(from, to, :decimal), do: checked(:lte, from, to, :decimal) == true
+  def interval?(from, to, _), do: interval?(from, to)
+
   def interval?(from, to) do
     valid_bound?(from) and valid_bound?(to) and
       (is_nil(from) or is_nil(to) or compare(:lte, from, to))
