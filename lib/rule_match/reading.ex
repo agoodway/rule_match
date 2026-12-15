@@ -34,7 +34,7 @@ defmodule RuleMatch.Reading do
   defp present_fingerprint?(_), do: false
 
   defp document(ruleset, rule) do
-    %{
+    doc = %{
       "conditions" => Enum.map(rule.conditions, &Codec.condition_to_map/1),
       "normalize" => %{
         "dates" => normalize_list(ruleset.normalize.dates),
@@ -47,7 +47,25 @@ defmodule RuleMatch.Reading do
           {name, roster_value(ruleset.rosters, name)}
         end)
     }
+
+    if ruleset.format == 2 do
+      deps = RuleMatch.Derived.dependencies(ruleset, rule)
+
+      pins = deps.functions
+
+      doc
+      |> extra("derived", deps.derived, %{})
+      |> extra("functions", pins, %{})
+      |> extra("definitions", Map.take(ruleset.programs.definitions, Map.keys(pins)), %{})
+      |> extra("stop_processing", rule.stop_processing, false)
+      |> extra("formulas", Map.has_key?(ruleset.programs.outcomes, rule.id), false)
+    else
+      doc
+    end
   end
+
+  defp extra(doc, _, value, value), do: doc
+  defp extra(doc, key, value, _), do: Map.put(doc, key, value)
 
   defp normalize_list(list) do
     list |> Enum.map(&to_string/1) |> Enum.sort() |> Enum.uniq()
@@ -89,7 +107,8 @@ defmodule RuleMatch.Reading do
   defp date_key(nil), do: {0, ""}
   defp date_key(value) when is_binary(value), do: {1, value}
 
-  defp canonical(value), do: IO.iodata_to_binary(encode(value))
+  @doc false
+  def canonical(value), do: IO.iodata_to_binary(encode(value))
 
   defp encode(%{} = map) do
     pairs =

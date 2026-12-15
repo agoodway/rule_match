@@ -14,6 +14,42 @@ defmodule RuleMatch.Comparison do
 
   def compare(_, _, _), do: false
 
+  # Managed ordering distinguishes incompatible domains from a false predicate.
+  def checked(op, left, right, spec) do
+    result =
+      if spec == :decimal or match?(%{type: :decimal}, spec) or is_struct(left, Decimal) do
+        with {:ok, a} <- decimal(left), {:ok, b} <- decimal(right), do: Decimal.compare(a, b)
+      else
+        order(value(left), value(right))
+      end
+
+    if result == :invalid, do: :invalid, else: accepts?(op, result)
+  end
+
+  defp decimal(%Decimal{} = n), do: {:ok, n}
+  defp decimal(n) when is_integer(n), do: {:ok, Decimal.new(n)}
+
+  # Keep the same bounded fixed-point representation across Decimal 2 and 3.
+  defp decimal(text) when is_binary(text) and byte_size(text) <= 146 do
+    case Regex.run(~r/\A(-?)([0-9]+)(?:\.([0-9]{1,48}))?\z/, text, capture: :all_but_first) do
+      [sign, whole] -> decimal_parts(sign, whole, "")
+      [sign, whole, fraction] -> decimal_parts(sign, whole, fraction)
+      _ -> :invalid
+    end
+  end
+
+  defp decimal(_), do: :invalid
+
+  defp decimal_parts(sign, whole, fraction) do
+    coefficient = String.to_integer(whole <> fraction)
+
+    if coefficient < Integer.pow(10, 96) do
+      {:ok, Decimal.new(if(sign == "-", do: -1, else: 1), coefficient, -byte_size(fraction))}
+    else
+      :invalid
+    end
+  end
+
   def fields(op, left, right, context) when op in [:eq, :neq] do
     case {value(left), value(right)} do
       {{:string, left}, {:string, right}} ->

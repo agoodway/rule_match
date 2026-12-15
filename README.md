@@ -20,6 +20,142 @@ end
 
 Requires Elixir 1.18+ for the built-in `JSON` module. Runtime dependencies include `ecto_sql` and `ecto_evolver`. Applications using PostgreSQL supply their own Postgrex dependency and supervised Ecto Repo; the package's Postgrex dependency and local Repo are only for development and testing.
 
+## External definitions and pure decisions
+
+Use the safe decoder for every external document, including previews. The
+arity-one decoders, file and Ecto adapters, and Store are trusted format 1
+interfaces. They can create atoms from outcome keys. Never use them to
+validate or reload external data.
+
+```elixir
+alias RuleMatch.{DecisionDiff, Ruleset}
+
+contract = %{
+  inputs: %{"tier" => :string, "category" => :string},
+  outcomes: %{"queue" => :string},
+  operators: ["eq"],
+  limits: %{rules: 100, work: 10_000}
+}
+
+json = File.read!("test/fixtures/ticket_routing.json")
+{:ok, snapshot} = Ruleset.from_json(json, mode: :safe, contract: contract)
+{:ok, plan} = RuleMatch.prepare(snapshot, contract)
+ticket = %{"tier" => "enterprise", "category" => "billing"}
+{:ok, result} = RuleMatch.evaluate(plan, ticket, explain: true, diagnostics: true)
+:ok = DecisionDiff.check(result, %{winner_id: "billing", outcome: %{"queue" => "billing"}})
+```
+
+Pass the same contract to import and preparation. Use `Ruleset.from_map/2`
+for decoded objects with string keys. JSON import also detects duplicate keys.
+A host supplies resolved rosters and registry entries in memory. Evaluation
+performs no persistence, actions or nested ruleset calls. Reuse the plan
+across candidates. Never accept a compiled plan from a document.
+
+- `RuleMatch.capabilities/0` reports supported formats, operators, strategies,
+  composition modes, expression versions, formula availability and ceilings.
+  A contract can lower any limit. Safe mode excludes regex, selectors and code.
+- Omitted input and outcome schemas allow arbitrary JSON fields. A schema
+  restricts names and types. Fields are optional unless declared with
+  `%{type: :string, required: true}`. Use `nullable: true` for explicit null.
+  Supported types include `:any`, `:map`, `:list`, `{:list, :string}`, `:number`,
+  `:integer`, `:boolean`, `:string`, `:decimal`, `:date` and `:datetime`.
+  Send decimal values as fixed-point text. Use dotted paths for nested
+  Predicated inputs. Native fields and normalization use top-level keys.
+  Candidate atom keys become strings. Duplicate representations fail.
+- A named predicate registry entry looks like
+  `predicates: %{"eligible" => %{version: "1", arity: 0, function: fun}}`.
+  The function takes the normalized candidate and an argument list of the
+  declared length, and returns a boolean. Review every host callback for
+  purity and bounded work. Change its immutable version when behavior changes.
+- Validation and strict evaluation failures return `{:error, errors}` with
+  JSON pointers and codes. Expression errors include byte spans. A structural
+  limit stops traversal. Semantic errors are bounded by `limits.errors`.
+  A valid empty result returns `{:ok, %RuleMatch.Decision{status: :no_match}}`.
+- A decision keeps author data in `outcome`, separate from `matches`,
+  `selected`, `selected_ids`, `winner_id`, `skipped_ids` and `fingerprint`.
+  Use `explain: true` for visited and skipped branches. Strict errors in
+  visited branches abort the entire decision. `DecisionDiff.compare/2`
+  reports changed winners even when the output is identical. A reading
+  fingerprint tracks prose freshness separately. Approval belongs to the host.
+
+### Format 2
+
+Set `"format": 2` to use new syntax. Export source with
+`Ruleset.to_json(snapshot, format: 2)` and reload through the safe decoder.
+Explicit format 1 exports and `Ruleset.save/2` reject lossy downgrades.
+Store does not persist format 2. Existing trusted matching APIs keep their
+original return shapes and alternatives.
+
+Rules rank by decreasing priority and specificity, then array order.
+The default strategy `"best"` stops at the winner. `diagnostics: true` also
+visits lower ranks without selecting them. Strategy `"all"` includes the
+first match with `"stop_processing": true` and skips the remaining rules.
+All conditions see the same candidate. Only selected outcomes are computed.
+
+For all, omit `composition` to collect in rank order. Use
+`{"mode":"merge"}` for first top-level occurrence, including null, or
+declare an operator per output field.
+
+```json
+{"mode":"aggregate","fields":{"total":"sum","labels":"unique","rating":{"op":"average","scale":2,"rounding":"half_even"}}}
+```
+
+Aggregates ignore absent fields and omit empty groups. Supported operators
+are sum, min, max, average, count, any, all, append, unique, first and last.
+Count includes explicit null. Append and unique concatenate arrays one level,
+preserving order. Average requires scale 0–28 and a Decimal rounding mode.
+For `{"mode":"custom","name":"build","version":"1"}`, register
+`reducers: %{"build" => %{version: "1", function: fun}}` on the host.
+The reducer takes ranked selected rows and returns a string-keyed JSON object.
+
+### Optional Predicated integration
+
+RuleMatch pins Predicated to a GitHub commit for development and tests.
+Native rules work independently. To enable expressions and typed formulas
+in a consuming application, add the same pin to its Mix dependencies.
+
+```elixir
+{:predicated, github: "themusicman/predicated",
+ ref: "e34c4c8eb4fcf2d1da38b090f4162ef3966f9378"}
+```
+
+This revision supports Decimal 2 and 3. Check `RuleMatch.capabilities/0`
+before enabling writes. The pin stays outside the published Hex package.
+
+For P1, allow `"expr"` in the contract and provide a typed input schema.
+The billing rule's two native conditions can be replaced by one condition
+with specificity two.
+
+```json
+{"op":"expr","language_version":1,"expression":"tier == 'enterprise' AND category == 'billing'"}
+```
+
+The strict tree runs directly. String equality is exact and missing reads
+can fail. Use explicit normalization and presence checks. Choose language
+version 2 for typed expressions. Host `functions` use Predicated's versioned
+registry. Pass time as an input. RuleMatch reserves work for native traversal and divides the remaining
+budget conservatively across program calls. Predicated does not return unused
+budget. See the [benchmark results](bench/README.md) for examples.
+
+For P2, declare derived names and types. Only referenced fields run, once in
+dependency order. Use `"formulas": true` to opt into tagged top-level outcome
+values. Without that flag ordinary objects remain data. This example takes
+`inputs: %{"price" => :decimal}` and returns `"0.30"` for `"0.10"`.
+
+```json
+{
+  "format": 2,
+  "formulas": true,
+  "derived": {"amount": {"type":"decimal","expression":"price + 0.20"}},
+  "rules": [{"id":"invoice","outcome":{"total":{"$formula":"amount"},"example":{"$literal":{"$formula":"text"}}}}]
+}
+```
+
+Save the source document, host contract and `RuleMatch.Plan.dependencies(plan)`
+with the resolved snapshot. On replay, pass the saved function version map
+as `required_functions` to preparation. A mismatch returns a validation error.
+Compare decision fingerprints before relying on a replay.
+
 ## Rulesets
 
 ```elixir
@@ -394,6 +530,17 @@ The roster API now uses `member` and `category` terminology. Existing roster JSO
 Not a Rete network, not a forward-chaining interpreter, and not a rule editor. Rules are only as current as the snapshot you load.
 
 ## Running tests locally
+
+After database setup, `mix test` exercises native decisions and both
+Predicated language versions using the revision in `mix.lock`.
+
+```bash
+MIX_ENV=test mix run --no-start test/support/atom_probe.exs
+MIX_ENV=test mix run --no-start bench/decisions.exs
+```
+
+The atom probe uses a separate warmed VM. The benchmark reports decode and preparation separately
+from repeated evaluation, with traces on and off.
 
 Install Elixir 1.18+, a compatible Erlang/OTP installation, and Docker with
 Compose v2. PostgreSQL 17 runs in Docker; Mix and the tests run on the host.

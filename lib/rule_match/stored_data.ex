@@ -15,10 +15,16 @@ defmodule RuleMatch.StoredData do
       {key, value}, {:ok, acc} when is_atom(key) or is_binary(key) ->
         key = to_string(key)
 
-        if Map.has_key?(acc, key) and Map.fetch!(acc, key) !== value do
-          {:halt, {:error, "conflicting values for attribute #{inspect(key)}"}}
-        else
-          {:cont, {:ok, Map.put(acc, key, value)}}
+        cond do
+          key in ~w(strategy composition derived formulas stop_processing) or
+              (key == "format" and value != 1) ->
+            {:halt, {:error, "format 2 requires in-memory evaluation"}}
+
+          Map.has_key?(acc, key) and Map.fetch!(acc, key) !== value ->
+            {:halt, {:error, "conflicting values for attribute #{inspect(key)}"}}
+
+          true ->
+            {:cont, {:ok, Map.put(acc, key, value)}}
         end
 
       _, _ ->

@@ -35,6 +35,39 @@ defmodule RuleMatch do
 
   alias RuleMatch.{Condition, Match, Rule, Ruleset}
 
+  @doc "Interchange formats and expression language versions supported by the loaded engine."
+  def capabilities do
+    languages =
+      if RuleMatch.Expression.available?() do
+        for {v, source, expected} <- [{1, "true", :boolean}, {2, "1 + 1", :integer}],
+            match?(
+              {:ok, _},
+              RuleMatch.Expression.compile(source, v, %{inputs: %{}, functions: []}, expected)
+            ),
+            do: v
+      else
+        []
+      end
+
+    {:ok, defaults} = RuleMatch.Contract.new(%{})
+
+    %{
+      formats: [1, 2],
+      strategies: [:best, :all],
+      composition: [:collect, :merge, :aggregate, :custom],
+      operators: RuleMatch.SafeCodec.operators(),
+      limits: defaults.limits,
+      expression_versions: languages,
+      formulas: 2 in languages
+    }
+  end
+
+  @doc "Validate and rank a snapshot for repeated pure evaluations."
+  def prepare(ruleset, contract \\ %{}), do: RuleMatch.Plan.new(ruleset, contract)
+
+  @doc "Evaluate a prepared snapshot without persistence or side effects."
+  def evaluate(plan, candidate, opts \\ []), do: RuleMatch.Plan.evaluate(plan, candidate, opts)
+
   @type rules :: Ruleset.t() | [Rule.t()]
 
   @type context :: map()
@@ -95,6 +128,10 @@ defmodule RuleMatch do
   """
   @spec match(rules(), map(), keyword()) :: {:ok, [Match.t()]}
   def match(rules, candidate, opts \\ [])
+
+  def match(%Ruleset{format: 2}, _, _) do
+    raise ArgumentError, "format 2 requires RuleMatch.prepare/2 and RuleMatch.evaluate/3"
+  end
 
   def match(%Ruleset{} = ruleset, candidate, opts) when is_map(candidate) do
     match(ruleset.rules, Ruleset.normalize(ruleset, candidate), ruleset_opts(ruleset, opts))

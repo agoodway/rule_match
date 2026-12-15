@@ -83,6 +83,7 @@ defmodule RuleMatch.Condition do
   child so a compound market-or-prefix clause is not treated as one weak test.
   """
   @spec specificity(t()) :: non_neg_integer()
+  def specificity({:expr, program}), do: RuleMatch.Expression.score(program.root)
   def specificity({:all, conds}), do: sum_specificity(conds)
   def specificity({:none, conds}), do: sum_specificity(conds)
   def specificity({:any, conds}), do: Enum.max([1 | Enum.map(conds, &specificity/1)])

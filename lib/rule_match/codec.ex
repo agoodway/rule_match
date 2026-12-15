@@ -75,7 +75,17 @@ defmodule RuleMatch.Codec do
 
   @doc "A rule as a JSON-ready map."
   @spec rule_to_map(Rule.t()) :: map()
+  def rule_to_map(%Rule{stop_processing: true}),
+    do: raise(ArgumentError, "stop_processing requires format 2")
+
   def rule_to_map(%Rule{} = rule) do
+    if RuleMatch.Plan.programs(rule.conditions) != [],
+      do: raise(ArgumentError, "expressions require format 2")
+
+    rule_to_map(rule, 1)
+  end
+
+  def rule_to_map(%Rule{} = rule, format) do
     meta = Map.delete(rule.meta, :specificity)
 
     %{
@@ -84,6 +94,7 @@ defmodule RuleMatch.Codec do
       "conditions" => Enum.map(rule.conditions, &condition_to_map/1),
       "outcome" => to_json_value(rule.outcome)
     }
+    |> put_unless("stop_processing", format == 2 and rule.stop_processing, false)
     |> put_unless("description", rule.description, nil)
     |> put_reading(rule)
     |> put_unless("tags", Enum.map(rule.tags, &to_string/1), [])
@@ -106,6 +117,9 @@ defmodule RuleMatch.Codec do
 
   @doc "A rule from its map form. Raises `ArgumentError` on a malformed rule."
   @spec rule_from_map(map()) :: Rule.t()
+  def rule_from_map(%{"stop_processing" => _}),
+    do: raise(ArgumentError, "stop_processing requires format 2")
+
   def rule_from_map(%{} = map) do
     id = Map.get(map, "id")
 
@@ -145,6 +159,9 @@ defmodule RuleMatch.Codec do
 
   @doc "A condition tuple as a JSON-ready map."
   @spec condition_to_map(RuleMatch.Condition.t()) :: map()
+  def condition_to_map({:expr, program}),
+    do: %{"op" => "expr", "expression" => program.source, "language_version" => program.version}
+
   def condition_to_map({op, field, value})
       when op in [:eq, :neq, :contains, :gt, :gte, :lt, :lte, :has, :starts_with, :ends_with] do
     %{"op" => Atom.to_string(op), "field" => to_string(field), "value" => to_json_value(value)}

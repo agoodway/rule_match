@@ -2,6 +2,16 @@ defmodule RuleMatch.CodecTest do
   use ExUnit.Case, async: true
   alias RuleMatch.{Codec, Rule, Roster}
 
+  test "the trusted rule codec rejects stopping syntax before decoding an outcome" do
+    assert_raise ArgumentError, ~r/format 2/, fn ->
+      Codec.rule_from_map(%{
+        "id" => "a",
+        "stop_processing" => true,
+        "outcome" => %{String.duplicate("x", 300) => true}
+      })
+    end
+  end
+
   test "rule metadata and nested outcomes round-trip without compiled specificity" do
     rule =
       Rule.new(
@@ -57,7 +67,11 @@ defmodule RuleMatch.CodecTest do
              })
 
     assert %{reading: "Hi.", reading_fingerprint: nil} =
-             Codec.rule_from_map(%{"id" => "open", "reading" => "Hi.", "reading_fingerprint" => ""})
+             Codec.rule_from_map(%{
+               "id" => "open",
+               "reading" => "Hi.",
+               "reading_fingerprint" => ""
+             })
 
     assert %{reading: nil, reading_fingerprint: nil} =
              Codec.rule_from_map(%{"id" => "orphan", "reading_fingerprint" => "sha256:abc"})

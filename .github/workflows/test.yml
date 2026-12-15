@@ -1,0 +1,39 @@
+name: RuleMatch
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    env:
+      MIX_ENV: test
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: rule_match
+          POSTGRES_PASSWORD: rule_match
+          POSTGRES_DB: rule_match_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U rule_match -d rule_match_test"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124
+        with:
+          elixir-version: '1.20.4'
+          otp-version: '28'
+      - run: mix deps.get --check-locked
+      - run: mix format --check-formatted
+      - run: mix compile --warnings-as-errors
+      - run: mix rule_match.setup
+      - run: mix test --warnings-as-errors
+      - run: mix run --no-start test/support/atom_probe.exs
