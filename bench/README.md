@@ -15,19 +15,19 @@ Each format 2 fixture uses `all` with collect. Every rule matches the same billi
 
 ## Local baseline
 
-Recorded on 2026-12-15 with Elixir 1.20.4, OTP 28, Predicated `e34c4c8` and Decimal 3.1.1 on an AMD Ryzen 9 7950X. Each timing cell shows p50 / p95 in microseconds.
+Recorded on 2026-12-15 with Elixir 1.20.4, OTP 28, Predicated `e34c4c8` and Decimal 3.2.1 on an AMD Ryzen 9 7950X. Each timing cell shows p50 / p95 in microseconds.
 
 | Rules | Fixture | Import and prepare | Evaluate | Evaluate with explanations |
 | ---: | --- | ---: | ---: | ---: |
-| 2 | Native | 56 / 97 | 11 / 13 | 11 / 12 |
-| 2 | Strict | 133 / 153 | 11 / 12 | 11 / 15 |
-| 2 | Formula | 235 / 251 | 16 / 19 | 16 / 19 |
-| 100 | Native | 1,710 / 1,937 | 203 / 244 | 206 / 263 |
-| 100 | Strict | 5,557 / 6,259 | 214 / 229 | 237 / 373 |
-| 100 | Formula | 5,556 / 6,079 | 296 / 304 | 300 / 309 |
-| 5,000 | Native | 92,784 / 114,868 | 10,364 / 12,418 | 11,145 / 17,654 |
-| 5,000 | Strict | 282,433 / 495,041 | 11,610 / 14,485 | 13,319 / 16,870 |
-| 5,000 | Formula | 541,274 / 674,132 | 17,136 / 19,914 | 17,680 / 18,911 |
+| 2 | Native | 46 / 104 | 8 / 12 | 8 / 9 |
+| 2 | Strict | 120 / 176 | 8 / 10 | 9 / 10 |
+| 2 | Formula | 213 / 253 | 13 / 16 | 13 / 16 |
+| 100 | Native | 1,150 / 1,311 | 133 / 160 | 152 / 222 |
+| 100 | Strict | 4,563 / 5,406 | 149 / 267 | 167 / 235 |
+| 100 | Formula | 4,879 / 5,666 | 235 / 244 | 245 / 259 |
+| 5,000 | Native | 63,893 / 67,868 | 6,864 / 8,481 | 7,282 / 9,438 |
+| 5,000 | Strict | 242,343 / 318,672 | 7,831 / 9,734 | 8,939 / 12,438 |
+| 5,000 | Formula | 457,692 / 504,495 | 14,437 / 17,476 | 15,131 / 17,834 |
 
 Import includes safe JSON decoding, validation, compilation, ranking and fingerprinting. It runs 25 times per fixture. Evaluation reuses one plan with 500, 100 and 25 samples respectively for 2, 100 and 5,000 rules. Each phase has one warm-up call. Percentiles use nearest ranks.
 
