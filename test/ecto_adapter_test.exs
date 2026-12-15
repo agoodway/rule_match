@@ -73,6 +73,55 @@ defmodule RuleMatch.EctoAdapterTest do
     assert {:error, :not_found} = Ruleset.load("Coverage", ecto_opts)
   end
 
+  test "all comparison operators persist and produce the same decision as the file adapter",
+       context do
+    %{opts: opts, ecto_opts: ecto_opts} = context
+    path = Path.join(__DIR__, "fixtures/comparison_rules.json")
+    definition = path |> File.read!() |> JSON.decode!()
+    conditions = hd(definition["rules"])["conditions"]
+    assert {:ok, _} = Store.create_ruleset(%{key: "comparisons"}, opts)
+
+    assert {:ok, _} =
+             Store.create_rule(
+               "comparisons",
+               %{
+                 rule_id: "eligible",
+                 conditions: conditions,
+                 outcome: %{"eligible" => true}
+               },
+               opts
+             )
+
+    assert {:ok, file} = Ruleset.load(path, adapter: RuleMatch.Adapters.File)
+    assert {:ok, database} = Ruleset.load("comparisons", ecto_opts)
+
+    candidate = %{
+      paid: 10,
+      billed: 20,
+      codes: ["a"],
+      answer: nil,
+      at: "2026-10-09T11:00:00Z",
+      start: 0,
+      finish: 10,
+      id: "AB-XYZ"
+    }
+
+    assert {:ok, %{rule_id: "eligible", eligible: true, specificity: 13}} =
+             RuleMatch.decide(database, candidate)
+
+    assert RuleMatch.decide(database, candidate) == RuleMatch.decide(file, candidate)
+    assert :nomatch = RuleMatch.decide(database, %{candidate | at: "2026-10-09T12:00:01Z"})
+
+    for condition <- [
+          %{"op" => "timestamp", "field" => "at", "comparison" => "lt", "value" => "bad"},
+          %{"op" => "approx", "field" => "paid", "value" => 10, "tolerance" => -1},
+          %{"op" => "length", "field" => "codes", "comparison" => "eq", "value" => 1.5}
+        ] do
+      assert {:error, %Ecto.Changeset{}} =
+               Store.update_rule("comparisons", "eligible", %{conditions: [condition]}, opts)
+    end
+  end
+
   test "empty rulesets load through the left join", %{opts: opts, ecto_opts: ecto_opts} do
     assert {:ok, _} = Store.create_ruleset(%{key: "empty"}, opts)
 

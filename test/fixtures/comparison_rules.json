@@ -1,0 +1,23 @@
+{
+  "format": 1,
+  "name": "Comparison operators",
+  "rules": [{
+    "id": "eligible",
+    "conditions": [
+      {"op": "compare_fields", "field": "paid", "comparison": "lte", "other_field": "billed"},
+      {"op": "has", "field": "codes", "value": "A"},
+      {"op": "has_any", "field": "codes", "values": ["A", "B"]},
+      {"op": "has_all", "field": "codes", "values": ["A"]},
+      {"op": "exists", "field": "answer"},
+      {"op": "missing", "field": "absent"},
+      {"op": "is_null", "field": "answer"},
+      {"op": "timestamp", "field": "at", "comparison": "lt", "value": "2026-10-09T12:00:00Z"},
+      {"op": "approx", "field": "paid", "value": 10, "tolerance": 0.5},
+      {"op": "overlaps", "start_field": "start", "end_field": "finish", "from": 10, "to": 20},
+      {"op": "starts_with", "field": "id", "value": "AB"},
+      {"op": "ends_with", "field": "id", "value": "YZ"},
+      {"op": "length", "field": "codes", "comparison": "gte", "value": 1}
+    ],
+    "outcome": {"eligible": true}
+  }]
+}

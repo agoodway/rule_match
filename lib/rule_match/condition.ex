@@ -7,6 +7,14 @@ defmodule RuleMatch.Condition do
     * `{:eq, field, value}` / `{:neq, field, value}`
     * `{:in, field, list}` / `{:not_in, field, list}`
     * `{:contains, field, substring}` — case-insensitive substring
+    * `{:starts_with, field, prefix}` / `{:ends_with, field, suffix}` — follows case settings
+    * `{:has, field, value}` / `{:has_any, field, values}` / `{:has_all, field, values}` — candidate list membership
+    * `{:exists, field}` / `{:missing, field}` / `{:is_null, field}` — key and null checks
+    * `{:compare_fields, field, comparison, other_field}` — compare two candidate fields
+    * `{:timestamp, field, comparison, value}` — compare full timestamps, preserving time
+    * `{:approx, field, value, tolerance}` — inclusive absolute numeric tolerance
+    * `{:overlaps, start_field, end_field, from, to}` — inclusive interval overlap
+    * `{:length, field, comparison, value}` — list items, map entries, or string graphemes
     * `{:matches, field, regex}` — `Regex.t` or a source string
     * `{:present, field}` / `{:blank, field}`
     * `{:gt, field, value}` / `{:gte, field, value}` / `{:lt, field, value}` / `{:lte, field, value}`
@@ -23,14 +31,27 @@ defmodule RuleMatch.Condition do
   See `RuleMatch.Codec` for the JSON form of every operator.
 
   A missing field fails every operator that needs a value. Only `:blank`
-  succeeds when the field is absent. `false` stored under a present key is a
+  and `:missing` succeed when the field is absent. `false` stored under a present key is a
   real value: lookup uses `Map.has_key?/2`, never `||`.
 
   String equality, membership, and `contains` are case-insensitive unless the
   context sets `:case_sensitive` to `true`.
+
+  New comparison operators use compatible types; an invalid or incompatible
+  operand fails even for `:neq`. Comparisons are `:eq`, `:neq`, `:gt`, `:gte`,
+  `:lt`, and `:lte`. Aware timestamps compare by instant; naive timestamps
+  compare only with naive timestamps. Existing ordering operators retain
+  their date-only handling of datetime structs.
+
+  `:exists` accepts any present value, including nil; `:is_null` requires a
+  present nil. `:has_all` with an empty required list passes for any candidate
+  list; `:has_any` with an empty list fails. Overlap permits explicit nil
+  endpoints as unbounded but requires both candidate keys. Reversed intervals
+  fail. Prefix/suffix and length accept empty strings; length rejects structs.
+
   """
 
-  alias RuleMatch.Roster
+  alias RuleMatch.{Comparison, Roster}
 
   @type t :: tuple()
 
@@ -88,6 +109,170 @@ defmodule RuleMatch.Condition do
   defp evaluate({:not, cond}, candidate, context) do
     detail = explain(cond, candidate, context)
     {:ok, not detail.passed, %{child: detail}}
+  end
+
+  defp evaluate({op, field}, candidate, _context) when op in [:exists, :missing, :is_null] do
+    fetched = fetch(candidate, field)
+
+    passed =
+      case op do
+        :exists -> fetched != :missing
+        :missing -> fetched == :missing
+        :is_null -> fetched == {:ok, nil}
+      end
+
+    actual =
+      case fetched do
+        {:ok, value} -> value
+        :missing -> :missing
+      end
+
+    {:ok, passed, %{field: field, actual: actual}}
+  end
+
+  defp evaluate({:compare_fields, field, op, other_field}, candidate, context)
+       when op in [:eq, :neq, :gt, :gte, :lt, :lte] do
+    actual = fetch_required(candidate, field)
+    expected = fetch_required(candidate, other_field)
+
+    passed =
+      case {actual, expected} do
+        {{:ok, left}, {:ok, right}} -> Comparison.fields(op, left, right, context)
+        _ -> false
+      end
+
+    {:ok, passed,
+     %{
+       field: field,
+       other_field: other_field,
+       comparison: op,
+       actual: fetched_value(actual),
+       expected: fetched_value(expected)
+     }}
+  end
+
+  defp evaluate({op, field, expected}, candidate, context)
+       when op in [:has, :has_any, :has_all] do
+    actual = fetch(candidate, field)
+
+    passed =
+      case actual do
+        {:ok, values} when is_list(values) ->
+          member = fn wanted -> Enum.any?(values, &equals?(&1, wanted, context)) end
+
+          case op do
+            :has -> member.(expected)
+            :has_any when is_list(expected) -> Enum.any?(expected, member)
+            :has_all when is_list(expected) -> Enum.all?(expected, member)
+            _ -> false
+          end
+
+        _ ->
+          false
+      end
+
+    {:ok, passed, %{field: field, expected: expected, actual: fetched_value(actual)}}
+  end
+
+  defp evaluate({op, field, expected}, candidate, context)
+       when op in [:starts_with, :ends_with] and is_binary(expected) do
+    actual = fetch(candidate, field)
+
+    passed =
+      case actual do
+        {:ok, value} when is_binary(value) ->
+          {value, expected} = fold_pair(value, expected, context)
+
+          case op do
+            :starts_with -> String.starts_with?(value, expected)
+            :ends_with -> String.ends_with?(value, expected)
+          end
+
+        _ ->
+          false
+      end
+
+    {:ok, passed, %{field: field, expected: expected, actual: fetched_value(actual)}}
+  end
+
+  defp evaluate({:approx, field, expected, tolerance}, candidate, _context) do
+    actual = fetch(candidate, field)
+
+    passed =
+      case actual do
+        {:ok, value}
+        when is_number(value) and is_number(expected) and
+               is_number(tolerance) and tolerance >= 0 ->
+          within_tolerance?(value, expected, tolerance)
+
+        _ ->
+          false
+      end
+
+    {:ok, passed,
+     %{field: field, expected: expected, tolerance: tolerance, actual: fetched_value(actual)}}
+  end
+
+  defp evaluate({:timestamp, field, op, expected}, candidate, _context) do
+    actual = fetch(candidate, field)
+
+    passed =
+      case actual do
+        {:ok, value} -> Comparison.timestamp(op, value, expected)
+        _ -> false
+      end
+
+    {:ok, passed,
+     %{field: field, comparison: op, expected: expected, actual: fetched_value(actual)}}
+  end
+
+  defp evaluate({:length, field, op, expected}, candidate, _context) do
+    actual = fetch(candidate, field)
+
+    count =
+      case actual do
+        {:ok, value} -> Comparison.length_of(value)
+        _ -> :invalid
+      end
+
+    passed =
+      case count do
+        {:ok, count} when is_integer(expected) and expected >= 0 ->
+          Comparison.compare(op, count, expected)
+
+        _ ->
+          false
+      end
+
+    detail = %{field: field, comparison: op, expected: expected, actual: fetched_value(actual)}
+
+    detail =
+      case count do
+        {:ok, count} -> Map.put(detail, :length, count)
+        _ -> detail
+      end
+
+    {:ok, passed, detail}
+  end
+
+  defp evaluate({:overlaps, start_field, end_field, from, to}, candidate, _context) do
+    start = fetch(candidate, start_field)
+    finish = fetch(candidate, end_field)
+
+    passed =
+      case {start, finish} do
+        {{:ok, start}, {:ok, finish}} -> Comparison.overlaps?(start, finish, from, to)
+        _ -> false
+      end
+
+    {:ok, passed,
+     %{
+       start_field: start_field,
+       end_field: end_field,
+       from: from,
+       to: to,
+       actual: %{from: fetched_value(start), to: fetched_value(finish)}
+     }}
   end
 
   defp evaluate({:blank, field}, candidate, _context) do
@@ -239,6 +424,15 @@ defmodule RuleMatch.Condition do
 
   defp evaluate(other, _candidate, _context), do: {:error, {:bad_condition, other}}
 
+  defp within_tolerance?(actual, expected, tolerance) do
+    abs(actual - expected) <= tolerance
+  rescue
+    ArithmeticError -> false
+  end
+
+  defp fetched_value({:ok, value}), do: value
+  defp fetched_value(:missing), do: :missing
+
   defp match_regex(field, regex, candidate) do
     case fetch_required(candidate, field) do
       :missing ->
@@ -357,6 +551,7 @@ defmodule RuleMatch.Condition do
 
   defp coerce_comparable(value), do: value
 
+  defp op_name({op, _, _, _, _}), do: op
   defp op_name({op, _, _}), do: op
   defp op_name({op, _, _, _}), do: op
   defp op_name({op, _}), do: op

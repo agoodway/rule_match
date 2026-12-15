@@ -313,6 +313,15 @@ RuleMatch.select(rules, [
 | `{"op": "present", "field": f}`, `blank` | `{:present, field}` | Blank is `nil` or `""`. |
 | `{"op": "gte", "field": f, "value": v}`, `gt` / `lt` / `lte` | `{:gte, field, value}` | Comparison. ISO dates compare as dates. |
 | `{"op": "between", "field": f, "from": a, "to": b}` | `{:between, field, from, to}` | Either bound may be `null` (open). |
+| `{"op": "compare_fields", "field": f, "comparison": "lte", "other_field": g}` | `{:compare_fields, f, :lte, g}` | Compare two candidate fields. |
+| `{"op": "has", "field": f, "value": v}` | `{:has, f, v}` | Candidate list contains a value. |
+| `{"op": "has_any", "field": f, "values": [...]}`, `has_all` | `{:has_any, f, values}` | Candidate list contains any/all required values. |
+| `{"op": "exists", "field": f}`, `missing` / `is_null` | `{:exists, f}` | Key exists, key is absent, or present value is null. |
+| `{"op": "timestamp", "field": f, "comparison": "lt", "value": "2026-10-09T12:00:00Z"}` | `{:timestamp, f, :lt, timestamp}` | Full timestamp comparison. |
+| `{"op": "approx", "field": f, "value": 10, "tolerance": 0.01}` | `{:approx, f, 10, 0.01}` | Absolute difference is at most the tolerance. |
+| `{"op": "overlaps", "start_field": f, "end_field": g, "from": a, "to": b}` | `{:overlaps, f, g, a, b}` | Inclusive interval overlap. |
+| `{"op": "starts_with", "field": f, "value": s}`, `ends_with` | `{:starts_with, f, s}` | String prefix/suffix; follows case settings. |
+| `{"op": "length", "field": f, "comparison": "gte", "value": 2}` | `{:length, f, :gte, 2}` | Compare list count, map size, or string grapheme length. |
 | `{"op": "all", "conditions": [...]}`, `any` / `none` | `{:all, conds}` | Compound. |
 | `{"op": "not", "condition": {...}}` | `{:not, cond}` | Negation. |
 | `{"op": "pred", "name": n, "args": a}` | `{:pred, name, args}` | Named function passed as `predicates:`, called as `fun.(candidate, args)`. |
@@ -321,6 +330,33 @@ RuleMatch.select(rules, [
 A roster condition reads the member from `member_field` (default `member_id`) and the date from `as_of_field` (default `as_of`). The category is a candidate field (`category_field`, default `category`), a literal (`"category": "read"`), or any category (`"category": "*"`). See `RuleMatch.Codec` for the full reference.
 
 A missing field fails every operator that needs a value. `{:eq, field, nil}` does not match a missing key; use `:blank` for that. `false` stored under a present key is a real value (`Map.has_key?/2`, never `||`).
+
+The `comparison` property accepts `eq`, `neq`, `gt`, `gte`, `lt`, or `lte`.
+Field comparisons use compatible types: numbers with numbers, dates with dates,
+and timestamps with the same timestamp domain. Ordinary string equality follows
+the case setting; string ordering is lexical. Boolean, list, and plain map field
+values support equality and inequality. Incompatible operands fail, including
+`neq`.
+
+`exists` checks key presence even for null, empty strings, and false. `missing`
+checks key absence. `is_null` requires a present key containing null. Collection
+operators require a candidate list and use the existing equality semantics;
+`has_all` with no required values passes for any list, while `has_any` with no
+required values fails.
+
+`timestamp` preserves time and accepts datetime structs or ISO 8601 strings.
+Offset-aware values compare by instant, including equivalent offsets; naive
+values compare only with other naive values. Date-only values are rejected.
+Existing `gt`/`gte`/`lt`/`lte`/`between` retain their date-only handling of datetime
+structs. `approx` requires numbers and a nonnegative absolute tolerance.
+
+Overlap includes touching endpoints, rejects reversed or incompatible intervals,
+and requires both candidate endpoint keys. Explicit null endpoints are unbounded;
+both rule bounds must be supplied, with null for an unbounded endpoint. Numeric,
+date, timestamp, and ordinary string intervals are supported. Length requires a
+nonnegative integer threshold; strings count Unicode graphemes, maps count keys,
+and lists count items. Structs are rejected. Empty strings and collections have
+length zero; prefix/suffix operations also accept empty strings.
 
 ## Rosters
 

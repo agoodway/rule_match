@@ -10,6 +10,19 @@ defmodule RuleMatch.Codec do
       {"op": "not_in", "field": "segment", "values": ["restricted"]}
       {"op": "neq", "field": "team", "value": "access_b"}
       {"op": "contains", "field": "note", "value": "example text"}
+      {"op": "starts_with", "field": "identifier", "value": "ABC"}
+      {"op": "ends_with", "field": "identifier", "value": "XYZ"}
+      {"op": "has", "field": "codes", "value": "A"}
+      {"op": "has_any", "field": "codes", "values": ["A", "B"]}
+      {"op": "has_all", "field": "codes", "values": ["A", "B"]}
+      {"op": "exists", "field": "answer"}
+      {"op": "missing", "field": "answer"}
+      {"op": "is_null", "field": "answer"}
+      {"op": "compare_fields", "field": "paid", "comparison": "lte", "other_field": "billed"}
+      {"op": "timestamp", "field": "submitted_at", "comparison": "lt", "value": "2026-10-09T12:00:00Z"}
+      {"op": "approx", "field": "measurement", "value": 10, "tolerance": 0.01}
+      {"op": "overlaps", "start_field": "start", "end_field": "finish", "from": "2026-01-01", "to": null}
+      {"op": "length", "field": "codes", "comparison": "gte", "value": 2}
       {"op": "matches", "field": "member_id", "pattern": "^w\\d+$"}
       {"op": "matches", "field": "member_id", "pattern": "^W\\d+$", "flags": ""}
       {"op": "present", "field": "member_id"}
@@ -33,12 +46,19 @@ defmodule RuleMatch.Codec do
   candidate field (`"category_field"`, default `"category"`), a literal
   (`"category": "read"`), or any category (`"category": "*"`).
 
+  `comparison` is one of `eq`, `neq`, `gt`, `gte`, `lt`, or `lte`.
+  Timestamp values are ISO 8601 strings with an offset for aware timestamps,
+  or without an offset for naive timestamps; these domains cannot be mixed.
+  Approximate equality requires a numeric value and nonnegative tolerance.
+  Length requires a nonnegative integer. Overlap requires both `from` and
+  `to`, using null for unbounded endpoints; bounds must be ordered and compatible.
+
   Dates are ISO 8601 strings. Decoding never creates atoms from field names,
   ops, or values. Outcome keys are the exception: they become atoms so that
   `result.access_status` works. Load only ruleset files you trust.
   """
 
-  alias RuleMatch.{Roster, Rule}
+  alias RuleMatch.{Comparison, Roster, Rule}
 
   @any_category "*"
 
@@ -46,9 +66,9 @@ defmodule RuleMatch.Codec do
   @regex_flag_letters %{caseless: "i", unicode: "u", multiline: "m", dotall: "s", extended: "x"}
   @regex_letter_flags Map.new(@regex_flag_letters, fn {flag, letter} -> {letter, flag} end)
 
-  @value_ops ~w(eq neq contains gt gte lt lte)
-  @list_ops ~w(in not_in)
-  @field_ops ~w(present blank)
+  @value_ops ~w(eq neq contains gt gte lt lte has starts_with ends_with)
+  @list_ops ~w(in not_in has_any has_all)
+  @field_ops ~w(present blank exists missing is_null)
   @compound_ops ~w(all any none)
 
   ## Rules
@@ -126,11 +146,11 @@ defmodule RuleMatch.Codec do
   @doc "A condition tuple as a JSON-ready map."
   @spec condition_to_map(RuleMatch.Condition.t()) :: map()
   def condition_to_map({op, field, value})
-      when op in [:eq, :neq, :contains, :gt, :gte, :lt, :lte] do
+      when op in [:eq, :neq, :contains, :gt, :gte, :lt, :lte, :has, :starts_with, :ends_with] do
     %{"op" => Atom.to_string(op), "field" => to_string(field), "value" => to_json_value(value)}
   end
 
-  def condition_to_map({op, field, values}) when op in [:in, :not_in] do
+  def condition_to_map({op, field, values}) when op in [:in, :not_in, :has_any, :has_all] do
     %{"op" => Atom.to_string(op), "field" => to_string(field), "values" => to_json_value(values)}
   end
 
@@ -150,7 +170,7 @@ defmodule RuleMatch.Codec do
     %{"op" => "matches", "field" => to_string(field), "pattern" => source}
   end
 
-  def condition_to_map({op, field}) when op in [:present, :blank] do
+  def condition_to_map({op, field}) when op in [:present, :blank, :exists, :missing, :is_null] do
     %{"op" => Atom.to_string(op), "field" => to_string(field)}
   end
 
@@ -198,13 +218,99 @@ defmodule RuleMatch.Codec do
     )
   end
 
+  def condition_to_map({:compare_fields, field, comparison, other_field}) do
+    %{
+      "op" => "compare_fields",
+      "field" => to_string(field),
+      "comparison" => Atom.to_string(comparison),
+      "other_field" => to_string(other_field)
+    }
+  end
+
+  def condition_to_map({op, field, comparison, value}) when op in [:timestamp, :length] do
+    %{
+      "op" => Atom.to_string(op),
+      "field" => to_string(field),
+      "comparison" => Atom.to_string(comparison),
+      "value" => to_json_value(value)
+    }
+  end
+
+  def condition_to_map({:approx, field, value, tolerance}) do
+    %{
+      "op" => "approx",
+      "field" => to_string(field),
+      "value" => to_json_value(value),
+      "tolerance" => tolerance
+    }
+  end
+
+  def condition_to_map({:overlaps, start_field, end_field, from, to}) do
+    %{
+      "op" => "overlaps",
+      "start_field" => to_string(start_field),
+      "end_field" => to_string(end_field),
+      "from" => to_json_value(from),
+      "to" => to_json_value(to)
+    }
+  end
+
   def condition_to_map(other),
     do: raise(ArgumentError, "cannot encode condition: #{inspect(other)}")
 
   @doc "A condition tuple from its map form. Raises `ArgumentError` on a malformed condition."
   @spec condition_from_map(map()) :: RuleMatch.Condition.t()
+  def condition_from_map(%{"op" => "compare_fields"} = map) do
+    {:compare_fields, field!(map), comparison!(map),
+     string!(required!(map, "other_field"), "other_field")}
+  end
+
+  def condition_from_map(%{"op" => "timestamp"} = map) do
+    value = required!(map, "value")
+
+    unless is_binary(value) and Comparison.valid_timestamp?(value),
+      do: raise(ArgumentError, "timestamp value must be an ISO 8601 timestamp")
+
+    {:timestamp, field!(map), comparison!(map), value}
+  end
+
+  def condition_from_map(%{"op" => "length"} = map) do
+    value = required!(map, "value")
+
+    unless is_integer(value) and value >= 0,
+      do: raise(ArgumentError, "length value must be a nonnegative integer")
+
+    {:length, field!(map), comparison!(map), value}
+  end
+
+  def condition_from_map(%{"op" => "approx"} = map) do
+    value = required!(map, "value")
+    tolerance = required!(map, "tolerance")
+
+    unless is_number(value) and is_number(tolerance) and tolerance >= 0,
+      do: raise(ArgumentError, "approx requires a numeric value and nonnegative tolerance")
+
+    {:approx, field!(map), value, tolerance}
+  end
+
+  def condition_from_map(%{"op" => "overlaps"} = map) do
+    from = required!(map, "from")
+    to = required!(map, "to")
+
+    unless Comparison.interval?(from, to),
+      do: raise(ArgumentError, "overlaps bounds must be compatible and ordered")
+
+    {:overlaps, string!(required!(map, "start_field"), "start_field"),
+     string!(required!(map, "end_field"), "end_field"), from, to}
+  end
+
   def condition_from_map(%{"op" => op} = map) when op in @value_ops do
-    {op_atom(op), field!(map), required!(map, "value")}
+    value = required!(map, "value")
+
+    if op in ["starts_with", "ends_with"] and not is_binary(value),
+      do: raise(ArgumentError, "#{op} value must be a string")
+
+    {op_atom(op), field!(map), value}
   end
 
   def condition_from_map(%{"op" => op} = map) when op in @list_ops do
@@ -441,6 +547,15 @@ defmodule RuleMatch.Codec do
   defp scalar?(value), do: not is_map(value) and not is_list(value)
 
   ## Helpers
+
+  defp comparison!(map) do
+    comparison = required!(map, "comparison")
+
+    case Enum.find(Comparison.operators(), &(Atom.to_string(&1) == comparison)) do
+      nil -> raise ArgumentError, "comparison must be eq, neq, gt, gte, lt, or lte"
+      op -> op
+    end
+  end
 
   defp op_atom(op), do: String.to_existing_atom(op)
 
