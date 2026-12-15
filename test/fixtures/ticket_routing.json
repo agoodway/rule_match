@@ -1,0 +1,21 @@
+{
+  "format": 1,
+  "name": "ticket_routing",
+  "rules": [
+    {
+      "id": "enterprise",
+      "priority": 10,
+      "conditions": [{"op": "eq", "field": "tier", "value": "enterprise"}],
+      "outcome": {"queue": "general"}
+    },
+    {
+      "id": "billing",
+      "priority": 10,
+      "conditions": [
+        {"op": "eq", "field": "tier", "value": "enterprise"},
+        {"op": "eq", "field": "category", "value": "billing"}
+      ],
+      "outcome": {"queue": "billing"}
+    }
+  ]
+}

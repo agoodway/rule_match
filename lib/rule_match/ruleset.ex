@@ -7,7 +7,7 @@ defmodule RuleMatch.Ruleset do
   `RuleMatch.Adapters.File`. The file identifier is a path; the Ecto
   identifier is an exact database key. Options override application
   configuration. Both sources are uncached; this struct is a snapshot.
-  `save/2` always exports a JSON file. Database persistence uses
+  `save/2` exports representable format 1 JSON. Database persistence uses
   `RuleMatch.Store` and separate `RuleMatch.Schemas` records.
 
   A ruleset file is JSON:
@@ -36,7 +36,12 @@ defmodule RuleMatch.Ruleset do
         }
       }
 
-  See `RuleMatch.Codec` for every condition shape. File loading and `save/2`
+  Use `from_json/2` or `from_map/2` with `mode: :safe` for external data, including
+  previews. Pass the same host contract to `RuleMatch.prepare/2` and use
+  `RuleMatch.evaluate/3` for decisions. The arity-one decoders, adapters and
+  Store are trusted format 1 paths and may create atoms from outcome keys.
+
+  See `RuleMatch.Codec` for every condition shape. Trusted file loading and `save/2`
   round-trip: `ruleset |> to_json() |> from_json()` gives back the same rules
   and rosters.
 
@@ -48,7 +53,13 @@ defmodule RuleMatch.Ruleset do
 
   @format 1
 
-  defstruct name: nil,
+  defstruct format: 1,
+            strategy: :best,
+            composition: nil,
+            derived: %{},
+            formulas: false,
+            programs: %{derived: [], outcomes: %{}, definitions: %{}},
+            name: nil,
             version: nil,
             description: nil,
             normalize: %{downcase: [], dates: []},
@@ -57,6 +68,12 @@ defmodule RuleMatch.Ruleset do
             meta: %{}
 
   @type t :: %__MODULE__{
+          format: 1 | 2,
+          strategy: :best | :all,
+          composition: map() | nil,
+          derived: map(),
+          formulas: boolean(),
+          programs: map(),
           name: String.t() | nil,
           version: String.t() | nil,
           description: String.t() | nil,
@@ -76,6 +93,11 @@ defmodule RuleMatch.Ruleset do
     normalize = Keyword.get(attrs, :normalize, %{})
 
     %__MODULE__{
+      format: Keyword.get(attrs, :format, 1),
+      strategy: Keyword.get(attrs, :strategy, :best),
+      composition: Keyword.get(attrs, :composition),
+      derived: Keyword.get(attrs, :derived, %{}),
+      formulas: Keyword.get(attrs, :formulas, false),
       name: Keyword.get(attrs, :name),
       version: Keyword.get(attrs, :version),
       description: Keyword.get(attrs, :description),
@@ -141,9 +163,27 @@ defmodule RuleMatch.Ruleset do
 
   @doc "Encode and export a JSON file, returning :ok or an error tuple; does not write to Store."
   @spec save(t(), Path.t()) :: :ok | {:error, term()}
-  def save(%__MODULE__{} = ruleset, path), do: File.write(path, to_json(ruleset))
+  def save(%__MODULE__{} = ruleset, path) do
+    with {:ok, json} <- to_json(ruleset, format: 1), do: File.write(path, json)
+  end
 
-  @doc "Decode a ruleset from a JSON string."
+  @doc "Import an external JSON document with mode: :safe and a host contract."
+  def from_json(json, opts), do: safe_import(json, opts, &RuleMatch.SafeCodec.from_json/2)
+
+  @doc "Import an external JSON map with mode: :safe and a host contract."
+  def from_map(map, opts), do: safe_import(map, opts, &RuleMatch.SafeCodec.from_map/2)
+
+  defp safe_import(value, opts, decode) do
+    with :safe <- Keyword.get(opts, :mode),
+         {:ok, contract} <- RuleMatch.Contract.new(Keyword.get(opts, :contract, %{})) do
+      decode.(value, contract)
+    else
+      {:error, _} = error -> error
+      _ -> {:error, [%{pointer: "", code: :invalid_mode}]}
+    end
+  end
+
+  @doc "Decode trusted format 1 JSON. External documents require from_json/2 with mode: :safe."
   @spec from_json(String.t()) :: {:ok, t()} | {:error, term()}
   def from_json(json) when is_binary(json) do
     case JSON.decode(json) do
@@ -156,10 +196,13 @@ defmodule RuleMatch.Ruleset do
   @spec to_json(t()) :: String.t()
   def to_json(%__MODULE__{} = ruleset), do: ruleset |> to_map() |> Codec.pretty()
 
-  @doc "Build a ruleset from decoded JSON (string keys)."
+  @doc "Decode a trusted format 1 map. External documents require from_map/2 with mode: :safe."
   @spec from_map(map()) :: {:ok, t()} | {:error, term()}
   def from_map(%{} = map) do
     with :ok <- check_format(Map.get(map, "format", @format)) do
+      if Enum.any?(~w(strategy derived formulas composition), &Map.has_key?(map, &1)),
+        do: raise(ArgumentError, "strategy, derived, formulas and composition require format 2")
+
       normalize = Map.get(map, "normalize", %{})
 
       {:ok,
@@ -187,15 +230,54 @@ defmodule RuleMatch.Ruleset do
   @doc "The ruleset as JSON-ready data (string keys)."
   @spec to_map(t()) :: map()
   def to_map(%__MODULE__{} = ruleset) do
+    case to_map(ruleset, format: ruleset.format) do
+      {:ok, doc} -> doc
+      {:error, _} -> raise ArgumentError, "unrepresentable ruleset format"
+    end
+  end
+
+  @doc "Export only if the target format preserves the definition."
+  def to_json(ruleset, opts) do
+    with {:ok, map} <- to_map(ruleset, opts), do: {:ok, Codec.pretty(map)}
+  end
+
+  def to_map(ruleset, opts) do
+    format = Keyword.fetch!(opts, :format)
+
+    cond do
+      format not in [1, 2] ->
+        {:error, [%{pointer: "/format", code: :unsupported_format}]}
+
+      format == 1 and
+          (ruleset.strategy != :best or ruleset.composition != nil or ruleset.formulas or
+             ruleset.derived != %{} or
+             Enum.any?(ruleset.rules, &(&1.stop_processing or expression?(&1.conditions)))) ->
+        {:error, [%{pointer: "/format", code: :lossy_downgrade}]}
+
+      true ->
+        {:ok, export(ruleset, format)}
+    end
+  end
+
+  defp expression?({:expr, _}), do: true
+  defp expression?({op, items}) when op in [:any, :all, :none, :not], do: expression?(items)
+  defp expression?(list) when is_list(list), do: Enum.any?(list, &expression?/1)
+  defp expression?(_), do: false
+
+  defp export(ruleset, format) do
     %{
-      "format" => @format,
+      "format" => format,
       "normalize" => %{
         "downcase" => ruleset.normalize.downcase,
         "dates" => ruleset.normalize.dates
       },
-      "rules" => Enum.map(ruleset.rules, &Codec.rule_to_map/1),
+      "rules" => Enum.map(ruleset.rules, &Codec.rule_to_map(&1, format)),
       "rosters" => Codec.rosters_to_map(ruleset.rosters)
     }
+    |> put_present("strategy", if(format == 2, do: Atom.to_string(ruleset.strategy)))
+    |> put_present("composition", ruleset.composition)
+    |> put_present("derived", if(ruleset.derived != %{}, do: ruleset.derived))
+    |> put_present("formulas", if(ruleset.formulas, do: true))
     |> put_present("name", ruleset.name)
     |> put_present("version", ruleset.version)
     |> put_present("description", ruleset.description)

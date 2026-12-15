@@ -24,8 +24,19 @@ defmodule RuleMatch.ReadingTest do
     %{ruleset: ruleset, rule: rule}
   end
 
+  test "upgrading the container alone preserves native format 1 readings", %{
+    ruleset: ruleset,
+    rule: rule
+  } do
+    doc = Ruleset.to_map(%{ruleset | rules: [rule]}) |> Map.put("format", 2)
+    assert {:ok, snapshot} = Ruleset.from_map(doc, mode: :safe)
+    assert Reading.fingerprint(snapshot, hd(snapshot.rules)) == @golden
+  end
+
   test "golden vector hashes the canonical bytes", %{ruleset: ruleset, rule: rule} do
-    assert :crypto.hash(:sha256, @bytes) |> Base.encode16(case: :lower) |> then(&("sha256:" <> &1)) ==
+    assert :crypto.hash(:sha256, @bytes)
+           |> Base.encode16(case: :lower)
+           |> then(&("sha256:" <> &1)) ==
              @golden
 
     assert Reading.fingerprint(ruleset, rule) == @golden

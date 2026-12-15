@@ -20,7 +20,7 @@ defmodule RuleMatch.MixProject do
   end
 
   def application do
-    [extra_applications: [:logger]]
+    [extra_applications: [:logger, :crypto]]
   end
 
   defp elixirc_paths(:test), do: ["lib", "dev/support", "test/support"]
@@ -29,6 +29,11 @@ defmodule RuleMatch.MixProject do
 
   defp deps do
     [
+      {:decimal, "~> 2.0 or ~> 3.0"},
+      {:predicated,
+       github: "themusicman/predicated",
+       ref: "e34c4c8eb4fcf2d1da38b090f4162ef3966f9378",
+       only: [:dev, :test]},
       {:ecto_sql, "~> 3.13"},
       {:ecto_evolver, "~> 0.1.0"},
       {:postgrex, "~> 0.22.0", only: [:dev, :test]}

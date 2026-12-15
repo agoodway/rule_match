@@ -25,6 +25,32 @@ defmodule RuleMatch.RulesetTest do
     {:roster, "access_c", [member: :asset_id, category: {:literal, "read"}, as_of: :checked_on]}
   ]
 
+  test "safe format 1 preserves native condition syntax and fails closed on regex" do
+    contract = %{
+      predicates: %{"custom" => %{version: "1", function: fn _, _ -> true end, arity: 2}}
+    }
+
+    for condition <- @every_op do
+      encoded = Codec.condition_to_map(condition)
+
+      doc = %{
+        "rules" => [%{"id" => "r", "conditions" => [encoded]}],
+        "rosters" => %{"access_a" => [], "access_b" => [], "access_c" => []}
+      }
+
+      result = Ruleset.from_map(doc, mode: :safe, contract: contract)
+
+      if encoded["op"] == "matches" do
+        assert {:error, [%{code: :unsupported_operator}]} = result
+      else
+        assert {:ok, ruleset} = result
+
+        assert {:ok, %{"rules" => [%{"conditions" => [^encoded]}]}} =
+                 Ruleset.to_map(ruleset, format: 1)
+      end
+    end
+  end
+
   test "every condition op survives a json round trip" do
     for condition <- @every_op do
       map = Codec.condition_to_map(condition)
@@ -179,7 +205,10 @@ defmodule RuleMatch.RulesetTest do
     assert Reading.status(ruleset, hd(ruleset.rules)) == :unsealed
 
     path =
-      Path.join(System.tmp_dir!(), "rule-match-reading-#{System.unique_integer([:positive])}.json")
+      Path.join(
+        System.tmp_dir!(),
+        "rule-match-reading-#{System.unique_integer([:positive])}.json"
+      )
 
     on_exit(fn -> File.rm(path) end)
 
