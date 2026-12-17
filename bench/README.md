@@ -84,14 +84,14 @@ Use `--skip-scale` to skip the 5,000-rule scale scenarios, or `--skip-memory` to
 
 ## Suite baseline (2026-12-17)
 
-Recorded with `mix bench --profile quick` on Elixir 1.20.4, OTP 28, 32 schedulers, AMD Ryzen 9 7950X, Predicated `e34c4c8`, Decimal 3.2.1 (before vs after performance optimization pass; 46/46 scenarios faster, **4.81x** geometric mean speedup).
+Recorded with `mix bench --profile quick` on Elixir 1.20.4, OTP 28, 32 schedulers, AMD Ryzen 9 7950X, Predicated `1.2.0`, Decimal 3.2.1 (before vs after performance optimization pass + Predicated 1.2.0).
 
 | Scenario | Before p50 | After p50 | Speedup | After Alloc/op | After Reds/op |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | `import/safe_decode_native_250` | 1.62 ms | 667.0 µs | 2.43x | 898.4 KB | 91,119 |
 | `import/prepare_only_native_250` | 2.98 ms | 1.12 ms | 2.66x | 1.74 MB | 256,609 |
-| `import/decode_prepare_strict_100` | 7.84 ms | 756.0 µs | 10.37x | 1.08 MB | 144,619 |
-| `import/decode_prepare_formula_100` | 7.85 ms | 1.88 ms | 4.17x | 1.48 MB | 188,243 |
+| `import/decode_prepare_strict_100` | 7.84 ms | 752.0 µs | 10.43x | 1.06 MB | 142,401 |
+| `import/decode_prepare_formula_100` | 7.85 ms | 1.02 ms | 7.70x | 1.45 MB | 184,807 |
 | `import/decode_prepare_roster_1000` | 28.75 ms | 15.22 ms | 1.89x | 17.82 MB | 1,904,132 |
 | `import/seal_readings_250` | 58.45 ms | 1.89 ms | 30.85x | 2.47 MB | 495,541 |
 | `import/decode_prepare_native_5000` | 193.57 ms | 95.58 ms | 2.03x | 59.99 MB | 6,831,615 |
@@ -100,15 +100,15 @@ Recorded with `mix bench --profile quick` on Elixir 1.20.4, OTP 28, 32 scheduler
 | `evaluate/best_late_hit_500` | 901.3 µs | 80.0 µs | 11.27x | 174.8 KB | 29,820 |
 | `evaluate/all_sparse_5pct_500` | 903.4 µs | 80.7 µs | 11.20x | 181.2 KB | 27,598 |
 | `evaluate/all_dense_native_500` | 946.0 µs | 73.8 µs | 12.83x | 164.6 KB | 21,880 |
-| `evaluate/all_dense_formula_500` | 1.82 ms | 589.2 µs | 3.09x | 1.09 MB | 132,331 |
+| `evaluate/all_dense_formula_500` | 1.82 ms | 494.9 µs | 3.68x | 930.7 KB | 123,686 |
 | `evaluate/scale_native_5000` | 16.11 ms | 755.4 µs | 21.32x | 1.39 MB | 210,775 |
-| `evaluate/scale_formula_5000` | 36.51 ms | 9.96 ms | 3.67x | 8.97 MB | 1,326,897 |
+| `evaluate/scale_formula_5000` | 36.51 ms | 8.27 ms | 4.41x | 7.80 MB | 1,228,658 |
 | `operators/string_eq_in_200` | 2.88 ms | 139.8 µs | 20.62x | 238.5 KB | 29,572 |
 | `operators/decimal_ordered_200` | 3.43 ms | 89.5 µs | 38.29x | 230.0 KB | 26,338 |
 | `operators/collections_and_fields_200` | 3.69 ms | 803.0 µs | 4.60x | 1018.1 KB | 108,828 |
 | `operators/roster_lookup_hit_100` | 165.7 µs | 52.4 µs | 3.16x | 72.3 KB | 9,899 |
 | `composition/collect_250` | 619.5 µs | 35.3 µs | 17.54x | 84.3 KB | 11,767 |
-| `composition/aggregate_decimal_250` | 3.32 ms | 2.23 ms | 1.49x | 2.11 MB | 201,558 |
+| `composition/aggregate_decimal_250` | 3.32 ms | 845.5 µs | 3.93x | 1.55 MB | 175,158 |
 | `legacy/select_hypertension_cleveland` | 687.8 µs | 418.4 µs | 1.64x | 548.8 KB | 122,366 |
 | `concurrency/best_early_hit_500_parallel` | 1.04M ops/s | 2.74M ops/s | 2.63x | — | — |
 | `concurrency/all_sparse_5pct_500_parallel` | 15.4K ops/s | 176.3K ops/s | 11.49x | — | — |

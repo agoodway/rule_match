@@ -110,17 +110,16 @@ The reducer takes ranked selected rows and returns a string-keyed JSON object.
 
 ### Optional Predicated integration
 
-RuleMatch pins Predicated to a GitHub commit for development and tests.
+RuleMatch declares Predicated (`~> 1.2`) as an optional dependency.
 Native rules work independently. To enable expressions and typed formulas
-in a consuming application, add the same pin to its Mix dependencies.
+in a consuming application, add Predicated to its Mix dependencies.
 
 ```elixir
-{:predicated, github: "themusicman/predicated",
- ref: "e34c4c8eb4fcf2d1da38b090f4162ef3966f9378"}
+{:predicated, "~> 1.2"}
 ```
 
-This revision supports Decimal 2 and 3. Check `RuleMatch.capabilities/0`
-before enabling writes. The pin stays outside the published Hex package.
+Predicated 1.2+ supports Decimal 2 and 3. Check `RuleMatch.capabilities/0`
+before enabling writes.
 
 For P1, allow `"expr"` in the contract and provide a typed input schema.
 The billing rule's two native conditions can be replaced by one condition
