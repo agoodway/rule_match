@@ -118,15 +118,7 @@ defmodule RuleMatch.Ruleset do
   """
   @spec seal_readings(t()) :: t()
   def seal_readings(%__MODULE__{} = ruleset) do
-    %{ruleset | rules: Enum.map(ruleset.rules, &seal_rule(ruleset, &1))}
-  end
-
-  defp seal_rule(ruleset, rule) do
-    if RuleMatch.Reading.present?(rule.reading) do
-      %{rule | reading_fingerprint: RuleMatch.Reading.fingerprint(ruleset, rule)}
-    else
-      %{rule | reading: nil, reading_fingerprint: nil}
-    end
+    RuleMatch.Reading.seal_all(ruleset)
   end
 
   @doc """
@@ -343,11 +335,19 @@ defmodule RuleMatch.Ruleset do
   end
 
   defp atomize_keys(candidate) do
-    Map.new(candidate, fn
-      {key, value} when is_binary(key) -> {existing_atom(key) || key, value}
-      pair -> pair
-    end)
+    if has_binary_key?(:maps.next(:maps.iterator(candidate))) do
+      Map.new(candidate, fn
+        {key, value} when is_binary(key) -> {existing_atom(key) || key, value}
+        pair -> pair
+      end)
+    else
+      candidate
+    end
   end
+
+  defp has_binary_key?(:none), do: false
+  defp has_binary_key?({key, _v, _iter}) when is_binary(key), do: true
+  defp has_binary_key?({_key, _v, iter}), do: has_binary_key?(:maps.next(iter))
 
   defp parse_date(%DateTime{} = datetime), do: DateTime.to_date(datetime)
   defp parse_date(%NaiveDateTime{} = datetime), do: NaiveDateTime.to_date(datetime)

@@ -24,7 +24,7 @@ defmodule RuleMatch.Derived do
   defp supported(fields, false) when map_size(fields) == 0, do: :ok
 
   defp supported(fields, _) do
-    if RuleMatch.capabilities().formulas do
+    if Expression.formulas_available?() do
       :ok
     else
       failure(
@@ -113,45 +113,85 @@ defmodule RuleMatch.Derived do
           is_map(value) and (is_map_key(value, "$literal") or is_map_key(value, "$formula")),
           do: {rule["id"], i, key, value}
 
-    with {:ok, entries} <-
-           compile_all(tagged, fn {id, index, key, node} ->
-             path = "/rules/#{index}/outcome"
+    if tagged == [] do
+      {:ok, %{}}
+    else
+      env = %{
+        fields: Expression.typed_fields(contract.inputs),
+        functions: contract.functions,
+        available?: Expression.available?()
+      }
 
-             with {:ok, entry} <- compile_node(node, key, contract, path),
-                  do: {:ok, {id, key, entry}}
-           end) do
-      {:ok, Enum.group_by(entries, &elem(&1, 0), fn {_, key, entry} -> {key, entry} end)}
+      {values, errors, _cache} =
+        Enum.reduce(tagged, {[], [], %{}}, fn {id, index, key, node}, {vals, errs, cache} ->
+          path = "/rules/#{index}/outcome"
+
+          case compile_node(node, key, contract, path, env, cache) do
+            {:ok, entry, cache} -> {[{id, key, entry} | vals], errs, cache}
+            {:error, details, cache} -> {vals, details ++ errs, cache}
+          end
+        end)
+
+      if errors == [] do
+        {:ok,
+         values
+         |> Enum.reverse()
+         |> Enum.group_by(&elem(&1, 0), fn {_, key, entry} -> {key, entry} end)}
+      else
+        {:error, errors}
+      end
     end
   end
 
-  defp compile_node(%{"$literal" => value} = node, key, contract, path)
+  defp compile_node(%{"$literal" => value} = node, key, contract, path, _env, cache)
        when map_size(node) == 1 do
     schema = if contract.outcomes == :any, do: :any, else: Map.take(contract.outcomes, [key])
 
     case Contract.errors(%{key => value}, schema, path) do
-      [] -> {:ok, {:literal, value}}
-      errors -> {:error, errors}
+      [] -> {:ok, {:literal, value}, cache}
+      errors -> {:error, errors, cache}
     end
   end
 
-  defp compile_node(%{"$formula" => source} = node, key, contract, path)
+  defp compile_node(%{"$formula" => source} = node, key, contract, path, env, cache)
        when map_size(node) == 1 do
     path = pointer(path, key) <> "/$formula"
     spec = if contract.outcomes == :any, do: :any, else: Map.get(contract.outcomes, key)
     type = if is_map(spec), do: spec.type, else: spec
 
-    with {:ok, program} <- compile(source, contract, :any, path) do
-      if type in [:any, program.type] or
-           (type == :number and program.type in [:integer, :decimal]) or
-           (type == :list and match?({:list, _}, program.type)) do
-        {:ok, {:formula, program, path, is_map(spec) and Map.get(spec, :nullable, false)}}
-      else
-        failure(path, :unexpected_type)
-      end
+    {compiled, cache} = compile_cached(source, env, cache)
+
+    case compiled do
+      {:ok, program} ->
+        if type in [:any, program.type] or
+             (type == :number and program.type in [:integer, :decimal]) or
+             (type == :list and match?({:list, _}, program.type)) do
+          {:ok, {:formula, program, path, is_map(spec) and Map.get(spec, :nullable, false)},
+           cache}
+        else
+          {:error, [%{pointer: path, code: :unexpected_type}], cache}
+        end
+
+      {:error, error} ->
+        {:error, elem(located(error, path), 1), cache}
     end
   end
 
-  defp compile_node(_, key, _, path), do: failure(pointer(path, key), :invalid_formula)
+  defp compile_node(_, key, _, path, _env, cache),
+    do: {:error, [%{pointer: pointer(path, key), code: :invalid_formula}], cache}
+
+  defp compile_cached(source, env, cache) do
+    case Map.fetch(cache, source) do
+      {:ok, result} ->
+        {result, cache}
+
+      :error ->
+        result =
+          Expression.compile_prepared(source, 2, env.fields, env.functions, :any, env.available?)
+
+        {result, Map.put(cache, source, result)}
+    end
+  end
 
   defp compile(source, contract, type, path) do
     case Expression.compile(source, 2, contract, type) do
@@ -162,6 +202,8 @@ defmodule RuleMatch.Derived do
 
   # Walk backwards through the validated topological order so each referenced
   # field adds its own prerequisites before those prerequisites are considered.
+  def finalize(%{programs: %{derived: []}} = ruleset), do: ruleset
+
   def finalize(ruleset) do
     {ordered, _, _} = referenced(ruleset, ruleset.rules)
     put_in(ruleset.programs.derived, ordered)
@@ -238,22 +280,47 @@ defmodule RuleMatch.Derived do
   end
 
   def outcomes(plan, selected, candidate) do
-    map_ok(selected, fn result ->
-      entries = Map.get(plan.ruleset.programs.outcomes, result.rule_id, [])
+    outcome_programs = plan.ruleset.programs.outcomes
 
-      with {:ok, values} <-
-             map_ok(entries, fn
-               {key, {:literal, value}} ->
-                 {:ok, {key, value}}
+    if map_size(outcome_programs) == 0 do
+      {:ok, selected}
+    else
+      budget = plan.expression_budget
 
-               {key, {:formula, program, path, nullable}} ->
-                 with {:ok, value} <-
-                        run(program, candidate, plan.expression_budget, path, nullable),
-                      do: {:ok, {key, value}}
-             end) do
-        {:ok, %{result | outcome: Map.merge(result.outcome, Map.new(values))}}
-      end
-    end)
+      map_ok(selected, fn result ->
+        case Map.fetch(outcome_programs, result.rule_id) do
+          :error ->
+            {:ok, result}
+
+          {:ok, []} ->
+            {:ok, result}
+
+          {:ok, entries} ->
+            with {:ok, outcome} <-
+                   apply_outcome_entries(entries, result.outcome, candidate, budget) do
+              {:ok, %{result | outcome: outcome}}
+            end
+        end
+      end)
+    end
+  end
+
+  defp apply_outcome_entries([], outcome, _candidate, _budget), do: {:ok, outcome}
+
+  defp apply_outcome_entries([{key, {:literal, value}} | rest], outcome, candidate, budget) do
+    apply_outcome_entries(rest, Map.put(outcome, key, value), candidate, budget)
+  end
+
+  defp apply_outcome_entries(
+         [{key, {:formula, program, path, nullable}} | rest],
+         outcome,
+         candidate,
+         budget
+       ) do
+    case run(program, candidate, budget, path, nullable) do
+      {:ok, value} -> apply_outcome_entries(rest, Map.put(outcome, key, value), candidate, budget)
+      error -> error
+    end
   end
 
   defp run(program, candidate, budget, path, nullable) do

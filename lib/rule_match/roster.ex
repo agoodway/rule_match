@@ -18,6 +18,8 @@ defmodule RuleMatch.Roster do
   expressed as higher-priority rules.
   """
 
+  alias RuleMatch.Comparison
+
   @type cell :: %{effective_on: Date.t() | nil, terminates_on: Date.t() | nil, meta: map()}
   @type t :: %{optional(String.t()) => %{optional({term(), term()}) => cell()}}
 
@@ -54,15 +56,45 @@ defmodule RuleMatch.Roster do
   @spec member(t(), atom() | String.t(), term(), term(), Date.t() | nil) ::
           {:ok, cell()} | :not_member
   def member(book, roster, member_id, category, as_of) do
-    table = Map.get(book, normalize_name(roster), %{})
+    case Map.fetch(book, normalize_name(roster)) do
+      {:ok, table} -> member_in_table(table, member_id, category, as_of)
+      :error -> :not_member
+    end
+  end
+
+  @doc false
+  def member_in_table(table, member_id, category, as_of) when map_size(table) == 0 do
+    _ = {member_id, category, as_of}
+    :not_member
+  end
+
+  def member_in_table(table, member_id, category, as_of) do
     member = normalize(member_id)
-    category = normalize(category)
+    cat = normalize(category)
 
     cell =
-      Map.get(table, {member, category}) ||
-        Map.get(table, {member, :any})
+      case Map.fetch(table, {member, cat}) do
+        {:ok, found} -> found
+        :error -> Map.get(table, {member, :any})
+      end
 
     if cell && covers?(cell, as_of), do: {:ok, cell}, else: :not_member
+  end
+
+  @doc false
+  def member_in_table?(table, _member_id, _category, _as_of) when map_size(table) == 0, do: false
+
+  def member_in_table?(table, member_id, category, as_of) do
+    member = normalize(member_id)
+    cat = normalize(category)
+
+    cell =
+      case Map.fetch(table, {member, cat}) do
+        {:ok, found} -> found
+        :error -> Map.get(table, {member, :any})
+      end
+
+    cell != nil and covers?(cell, as_of)
   end
 
   @doc "Boolean form of `member/5`."
@@ -88,12 +120,11 @@ defmodule RuleMatch.Roster do
 
   defp normalize(:any), do: :any
   defp normalize(nil), do: nil
+  defp normalize(value) when is_binary(value), do: Comparison.fold_trim(value)
 
-  defp normalize(value) when is_binary(value) do
-    value |> String.trim() |> String.downcase()
-  end
+  defp normalize(value) when is_atom(value),
+    do: value |> Atom.to_string() |> Comparison.fold_trim()
 
-  defp normalize(value) when is_atom(value), do: value |> Atom.to_string() |> normalize()
   defp normalize(value), do: value
 
   defp normalize_name(name) when is_binary(name), do: name

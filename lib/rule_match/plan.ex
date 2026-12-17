@@ -8,7 +8,8 @@ defmodule RuleMatch.Plan do
     Fingerprint,
     Ruleset,
     SafeCodec,
-    SafeDocument
+    SafeDocument,
+    StrictCondition
   }
 
   defstruct [
@@ -18,14 +19,17 @@ defmodule RuleMatch.Plan do
     :fingerprint,
     :expression_budget,
     :native_budget,
-    :dependencies
+    :dependencies,
+    :input_schema,
+    :norm_downcase,
+    :norm_dates
   ]
 
   def new(%Ruleset{} = snapshot, opts) do
     with {:ok, c} <- Contract.new(opts),
          {:ok, doc} <- Ruleset.to_map(snapshot, format: snapshot.format),
          {:ok, ruleset} <- SafeCodec.from_map(compact(doc), c) do
-      ranked = rank(ruleset.rules)
+      ranked = rank(ruleset.rules, c.inputs, ruleset.derived, ruleset.rosters)
       expressions = Enum.flat_map(ruleset.rules, &programs(&1.conditions))
 
       dependencies = dependencies(ruleset, c.inputs, expressions)
@@ -48,7 +52,10 @@ defmodule RuleMatch.Plan do
         contract: c,
         expression_budget: budget,
         native_budget: work - count * budget,
-        dependencies: dependencies
+        dependencies: dependencies,
+        input_schema: Contract.compile_input_schema(c.inputs),
+        norm_downcase: Enum.uniq(ruleset.normalize.downcase),
+        norm_dates: Enum.uniq(ruleset.normalize.dates)
       }
 
       if c.required_functions == nil or c.required_functions == dependencies.functions do
@@ -76,13 +83,17 @@ defmodule RuleMatch.Plan do
   defp omit(doc, defaults),
     do: Map.reject(doc, fn {k, v} -> Map.fetch(defaults, k) == {:ok, v} end)
 
-  defp rank(rules) do
+  defp rank(rules, inputs, derived, rosters) do
     rules
     |> Enum.with_index(fn rule, index ->
+      specificity = Enum.sum(Enum.map(rule.conditions, &Condition.specificity/1))
+
       %{
         rule: rule,
         index: index,
-        specificity: Enum.sum(Enum.map(rule.conditions, &Condition.specificity/1))
+        specificity: specificity,
+        score: [rule.priority, specificity],
+        compiled: StrictCondition.compile_all(rule.conditions, inputs, derived, rosters)
       }
     end)
     |> Enum.sort_by(&{-&1.rule.priority, -&1.specificity, &1.index})
@@ -126,17 +137,12 @@ defmodule RuleMatch.Plan do
     end
   end
 
-  defp finalize(result, plan) do
-    result = %{
-      result
-      | selected: encode_rows(result.selected),
-        matches: encode_rows(result.matches),
-        outcome: encode(result.outcome)
-    }
+  defp finalize(%{status: :no_match} = result, _plan), do: {:ok, result}
 
-    with :ok <- SafeDocument.validate(result.outcome, plan.contract.limits) do
+  defp finalize(result, plan) do
+    with :ok <- validate_outcome(result.outcome, plan) do
       case plan.ruleset.composition do
-        %{"mode" => "custom"} when result.status == :matched ->
+        %{"mode" => "custom"} ->
           case Contract.errors(result.outcome, plan.contract.outcomes, "/outcome") do
             [] -> {:ok, result}
             errors -> Contract.diagnostics(errors, plan.contract.limits.errors)
@@ -148,12 +154,27 @@ defmodule RuleMatch.Plan do
     end
   end
 
-  defp encode_rows(rows),
-    do:
-      Enum.map(rows, fn
-        %{outcome: data} = row -> %{row | outcome: encode(data)}
-        row -> row
-      end)
+  # Static best/collect outcomes are subsets of an already-validated document;
+  # formula best/collect outcomes were already validated in Evaluator.
+  defp validate_outcome(_outcome, %{ruleset: %{strategy: :best}}), do: :ok
+  defp validate_outcome(_outcome, %{ruleset: %{composition: nil}}), do: :ok
+  defp validate_outcome(_outcome, %{ruleset: %{composition: %{"mode" => "collect"}}}), do: :ok
+
+  defp validate_outcome(
+         outcome,
+         %{ruleset: %{formulas: false, composition: %{"mode" => "merge"}}} = plan
+       )
+       when is_map(outcome) do
+    if map_size(outcome) > plan.contract.limits.collection do
+      {:error, [%{pointer: "", code: :collection_limit}]}
+    else
+      :ok
+    end
+  end
+
+  defp validate_outcome(outcome, plan) do
+    SafeDocument.validate(outcome, plan.contract.limits)
+  end
 
   @doc false
   def encode(%Decimal{} = v), do: Decimal.to_string(v, :normal)

@@ -81,6 +81,13 @@ defmodule RuleMatch.Composition do
     end
   end
 
+  @doc false
+  def compose_validated(nil, selected, registry),
+    do: reduce_selected(%{"mode" => "collect"}, selected, registry)
+
+  def compose_validated(spec, selected, registry),
+    do: reduce_selected(spec, selected, registry)
+
   defp reduce_selected(%{"mode" => "collect"}, selected, _),
     do: {:ok, Enum.map(selected, & &1.outcome)}
 
@@ -98,20 +105,39 @@ defmodule RuleMatch.Composition do
   end
 
   defp reduce_selected(%{"mode" => "aggregate", "fields" => fields}, selected, _) do
-    contributions =
-      for row <- Enum.reverse(selected),
-          {field, value} <- row.outcome,
-          Map.has_key?(fields, field),
-          reduce: %{} do
-        acc -> Map.update(acc, field, [value], &[value | &1])
-      end
+    contributions = collect_contributions(selected, fields, %{})
 
-    Enum.reduce_while(Enum.sort(contributions), {:ok, %{}}, fn {field, values}, {:ok, acc} ->
-      case aggregate(Map.fetch!(fields, field), values) do
+    Enum.reduce_while(Enum.sort(contributions), {:ok, %{}}, fn {field, rev_values}, {:ok, acc} ->
+      case aggregate(Map.fetch!(fields, field), Enum.reverse(rev_values)) do
         {:ok, value} -> {:cont, {:ok, Map.put(acc, field, value)}}
         :invalid -> {:halt, {:error, [error(field_path(field), :incompatible_values)]}}
       end
     end)
+  end
+
+  defp collect_contributions([], _fields, acc), do: acc
+
+  defp collect_contributions([%{outcome: outcome} | rest], fields, acc) do
+    acc =
+      add_outcome_fields(:maps.next(:maps.iterator(outcome)), fields, acc)
+
+    collect_contributions(rest, fields, acc)
+  end
+
+  defp add_outcome_fields(:none, _fields, acc), do: acc
+
+  defp add_outcome_fields({field, value, iter}, fields, acc) do
+    acc =
+      if :maps.is_key(field, fields) do
+        case acc do
+          %{^field => existing} -> Map.put(acc, field, [value | existing])
+          _ -> Map.put(acc, field, [value])
+        end
+      else
+        acc
+      end
+
+    add_outcome_fields(:maps.next(iter), fields, acc)
   end
 
   defp reducer_error, do: {:error, [error("/composition", :invalid_reducer_result)]}
@@ -148,37 +174,54 @@ defmodule RuleMatch.Composition do
   end
 
   defp aggregate(op, values) do
-    cond do
-      not Enum.all?(values, &numeric?/1) -> :invalid
-      Enum.any?(values, &is_struct(&1, Decimal)) and Enum.any?(values, &is_float/1) -> :invalid
-      is_map(op) or Enum.any?(values, &is_struct(&1, Decimal)) -> decimal_result(op, values)
-      op == "sum" -> {:ok, Enum.sum(values)}
-      op == "min" -> {:ok, Enum.min(values)}
-      op == "max" -> {:ok, Enum.max(values)}
+    case classify_numeric(values, false, false) do
+      :invalid ->
+        :invalid
+
+      {true, true} ->
+        :invalid
+
+      {has_decimal?, _has_float?} ->
+        cond do
+          is_map(op) or has_decimal? -> decimal_result(op, values)
+          op == "sum" -> {:ok, Enum.sum(values)}
+          op == "min" -> {:ok, Enum.min(values)}
+          op == "max" -> {:ok, Enum.max(values)}
+        end
     end
   rescue
     _ in [ArithmeticError, Decimal.Error, ArgumentError] -> :invalid
   end
 
+  defp classify_numeric([], has_dec?, has_flt?), do: {has_dec?, has_flt?}
+
+  defp classify_numeric([%Decimal{coef: coef, exp: exp} | rest], _has_dec?, has_flt?)
+       when is_integer(coef) and abs(exp) <= 1_000 do
+    if has_flt?, do: :invalid, else: classify_numeric(rest, true, false)
+  end
+
+  defp classify_numeric([v | rest], has_dec?, _has_flt?) when is_float(v) do
+    if has_dec?, do: :invalid, else: classify_numeric(rest, false, true)
+  end
+
+  defp classify_numeric([v | rest], has_dec?, has_flt?) when is_integer(v) do
+    classify_numeric(rest, has_dec?, has_flt?)
+  end
+
+  defp classify_numeric(_, _, _), do: :invalid
+
   defp numeric?(%Decimal{coef: coef, exp: exp}), do: is_integer(coef) and abs(exp) <= 1_000
   defp numeric?(value), do: is_number(value)
 
   defp decimal_result(op, values) do
-    decimals =
-      Enum.map(values, fn
-        f when is_float(f) -> Decimal.from_float(f)
-        n -> Decimal.new(n)
-      end)
+    {decimals_rev, count, max_digits, max_places} =
+      convert_decimals(values, [], 0, 0, 0)
+
+    decimals = Enum.reverse(decimals_rev)
 
     # Allow all aligned digits and carry digits, plus guard digits for division
     # by the contribution count before rounding once to the requested scale.
-    digits =
-      Enum.max(
-        Enum.map(decimals, fn d -> byte_size(Integer.to_string(d.coef)) + max(0, d.exp) end)
-      )
-
-    places = Enum.max(Enum.map(decimals, fn d -> max(0, -d.exp) end))
-    precision = digits + places + 2 * byte_size(Integer.to_string(length(values))) + 30
+    precision = max_digits + max_places + 2 * digit_count(count) + 30
 
     Decimal.Context.with(%Decimal.Context{precision: precision}, fn ->
       value =
@@ -195,11 +238,44 @@ defmodule RuleMatch.Composition do
           %{"op" => "average", "scale" => scale, "rounding" => rounding} ->
             decimals
             |> Enum.reduce(&Decimal.add/2)
-            |> Decimal.div(length(values))
+            |> Decimal.div(count)
             |> Decimal.round(scale, Map.fetch!(@rounding, rounding))
         end
 
       if numeric?(value), do: {:ok, Decimal.to_string(value, :normal)}, else: :invalid
     end)
   end
+
+  defp convert_decimals([], acc, count, max_d, max_p), do: {acc, count, max_d, max_p}
+
+  defp convert_decimals([v | rest], acc, count, max_d, max_p) do
+    d =
+      case v do
+        %Decimal{} = dec -> dec
+        f when is_float(f) -> Decimal.from_float(f)
+        n -> Decimal.new(n)
+      end
+
+    digits = digit_count(d.coef) + max(0, d.exp)
+    places = max(0, -d.exp)
+
+    convert_decimals(
+      rest,
+      [d | acc],
+      count + 1,
+      max(max_d, digits),
+      max(max_p, places)
+    )
+  end
+
+  defp digit_count(n) when n < 10, do: 1
+  defp digit_count(n) when n < 100, do: 2
+  defp digit_count(n) when n < 1_000, do: 3
+  defp digit_count(n) when n < 10_000, do: 4
+  defp digit_count(n) when n < 100_000, do: 5
+  defp digit_count(n) when n < 1_000_000, do: 6
+  defp digit_count(n) when n < 10_000_000, do: 7
+  defp digit_count(n) when n < 100_000_000, do: 8
+  defp digit_count(n) when n < 1_000_000_000, do: 9
+  defp digit_count(n), do: 9 + digit_count(div(n, 1_000_000_000))
 end

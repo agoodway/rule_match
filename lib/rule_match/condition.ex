@@ -57,7 +57,117 @@ defmodule RuleMatch.Condition do
 
   @doc "Does this condition hold for the candidate?"
   @spec match?(t(), map(), map()) :: boolean()
-  def match?(condition, candidate, context \\ %{}) do
+  def match?(condition, candidate, context \\ %{})
+
+  def match?({:all, conds}, candidate, context) when is_list(conds),
+    do: Enum.all?(conds, &match?(&1, candidate, context))
+
+  def match?({:any, conds}, candidate, context) when is_list(conds),
+    do: Enum.any?(conds, &match?(&1, candidate, context))
+
+  def match?({:none, conds}, candidate, context) when is_list(conds),
+    do: not Enum.any?(conds, &match?(&1, candidate, context))
+
+  def match?({:not, cond}, candidate, context),
+    do: not match?(cond, candidate, context)
+
+  def match?({:eq, field, expected}, candidate, context) do
+    case fetch_required(candidate, field) do
+      {:ok, actual} -> equals?(actual, expected, context)
+      :missing -> false
+    end
+  end
+
+  def match?({:neq, field, expected}, candidate, context) do
+    case fetch_required(candidate, field) do
+      {:ok, actual} -> not equals?(actual, expected, context)
+      :missing -> false
+    end
+  end
+
+  def match?({:in, field, expected}, candidate, context) when is_list(expected) do
+    case fetch_required(candidate, field) do
+      {:ok, actual} -> Enum.any?(expected, &equals?(actual, &1, context))
+      :missing -> false
+    end
+  end
+
+  def match?({:not_in, field, expected}, candidate, context) when is_list(expected) do
+    case fetch_required(candidate, field) do
+      {:ok, actual} -> not Enum.any?(expected, &equals?(actual, &1, context))
+      :missing -> false
+    end
+  end
+
+  def match?({:between, field, from, to}, candidate, _context) do
+    case fetch_required(candidate, field) do
+      {:ok, actual} ->
+        left = coerce_comparable(actual)
+        comparable?(left) and bound_ok?(:gte, left, from) and bound_ok?(:lte, left, to)
+
+      :missing ->
+        false
+    end
+  end
+
+  def match?({op, field, expected}, candidate, _context) when op in [:gt, :gte, :lt, :lte] do
+    case fetch_required(candidate, field) do
+      {:ok, actual} ->
+        left = coerce_comparable(actual)
+        comparable?(left) and compare(op, left, coerce_comparable(expected))
+
+      :missing ->
+        false
+    end
+  end
+
+  def match?({:matches, field, %Regex{} = regex}, candidate, _context) do
+    case fetch_required(candidate, field) do
+      {:ok, actual} when is_binary(actual) -> Regex.match?(regex, actual)
+      _ -> false
+    end
+  end
+
+  def match?({:roster, name, opts}, candidate, context) do
+    rosters = Map.get(context, :rosters, %{})
+    member_field = Keyword.get(opts, :member, :member_id)
+    category_spec = Keyword.get(opts, :category, :category)
+    as_of_field = Keyword.get(opts, :as_of, :as_of)
+
+    with {:ok, member} <- fetch_required(candidate, member_field),
+         {:ok, as_of} <- fetch_required(candidate, as_of_field) do
+      category = resolve_category(category_spec, candidate)
+      Roster.member?(rosters, name, member, category, coerce_comparable(as_of))
+    else
+      :missing -> false
+    end
+  end
+
+  def match?({:present, field}, candidate, _context) do
+    case fetch(candidate, field) do
+      {:ok, value} -> not blank?(value)
+      :missing -> false
+    end
+  end
+
+  def match?({:blank, field}, candidate, _context) do
+    case fetch(candidate, field) do
+      {:ok, value} -> blank?(value)
+      :missing -> true
+    end
+  end
+
+  def match?({op, field}, candidate, _context) when op in [:exists, :missing, :is_null] do
+    fetched = fetch(candidate, field)
+
+    case op do
+      :exists -> fetched != :missing
+      :missing -> fetched == :missing
+      :is_null -> fetched == {:ok, nil}
+    end
+  end
+
+  def match?(condition, candidate, context) do
     case evaluate(condition, candidate, context) do
       {:ok, true, _} -> true
       _ -> false
@@ -501,7 +611,7 @@ defmodule RuleMatch.Condition do
     if Map.get(context, :case_sensitive, false) do
       left == right
     else
-      String.downcase(String.trim(left)) == String.downcase(String.trim(right))
+      Comparison.fold_trim(left) === Comparison.fold_trim(right)
     end
   end
 
@@ -513,7 +623,7 @@ defmodule RuleMatch.Condition do
     if Map.get(context, :case_sensitive, false) do
       {left, right}
     else
-      {String.downcase(left), String.downcase(right)}
+      {Comparison.fast_downcase(left), Comparison.fast_downcase(right)}
     end
   end
 
@@ -544,9 +654,17 @@ defmodule RuleMatch.Condition do
   defp coerce_comparable(%NaiveDateTime{} = datetime), do: NaiveDateTime.to_date(datetime)
 
   defp coerce_comparable(value) when is_binary(value) do
-    case Date.from_iso8601(String.trim(value)) do
-      {:ok, date} -> date
-      _ -> value
+    trimmed = Comparison.fast_trim(value)
+
+    case trimmed do
+      <<c, _::binary>> when byte_size(trimmed) >= 10 and (c in ?0..?9 or c == ?- or c == ?+) ->
+        case Date.from_iso8601(trimmed) do
+          {:ok, date} -> date
+          _ -> value
+        end
+
+      _ ->
+        value
     end
   end
 

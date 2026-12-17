@@ -134,19 +134,31 @@ defmodule RuleMatch do
   end
 
   def match(%Ruleset{} = ruleset, candidate, opts) when is_map(candidate) do
-    match(ruleset.rules, Ruleset.normalize(ruleset, candidate), ruleset_opts(ruleset, opts))
+    ctx = context(ruleset_opts(ruleset, opts))
+    match_with_context(ruleset.rules, Ruleset.normalize(ruleset, candidate), ctx)
   end
 
   def match(rules, candidate, opts) when is_list(rules) and is_map(candidate) do
-    context = context(opts)
+    match_with_context(rules, candidate, context(opts))
+  end
 
+  defp match_with_context(rules, candidate, context) do
     matches =
       rules
-      |> Enum.filter(&rule_matches?(&1, candidate, context))
-      |> Enum.map(&to_match(&1, candidate, context))
+      |> collect_matches(candidate, context, [])
       |> Enum.sort_by(& &1.score, :desc)
 
     {:ok, matches}
+  end
+
+  defp collect_matches([], _candidate, _context, acc), do: Enum.reverse(acc)
+
+  defp collect_matches([rule | rest], candidate, context, acc) do
+    if rule_matches?(rule, candidate, context) do
+      collect_matches(rest, candidate, context, [to_match(rule, candidate, context) | acc])
+    else
+      collect_matches(rest, candidate, context, acc)
+    end
   end
 
   @doc """
@@ -205,28 +217,49 @@ defmodule RuleMatch do
   `strategy: :all` to attach every matching rule instead of only the best.
   """
   @spec select(rules(), [map()], keyword()) :: [map()]
-  def select(rules, candidates, opts \\ []) when is_list(candidates) do
+  def select(rules, candidates, opts \\ [])
+
+  def select(%Ruleset{format: 2}, _, _) do
+    raise ArgumentError, "format 2 requires RuleMatch.prepare/2 and RuleMatch.evaluate/3"
+  end
+
+  def select(%Ruleset{} = ruleset, candidates, opts) when is_list(candidates) do
     strategy = Keyword.get(opts, :strategy, :best)
+    ctx = context(ruleset_opts(ruleset, opts))
+    rules = ruleset.rules
 
-    # With a ruleset, `match/3` normalizes each candidate; the original is returned.
-    candidates
-    |> Enum.map(fn candidate ->
-      {:ok, matches} = match(rules, candidate, opts)
-      {candidate, matches}
-    end)
-    |> Enum.flat_map(fn
-      {_candidate, []} ->
-        []
+    select_loop(candidates, rules, ruleset, ctx, strategy, [])
+  end
 
-      {candidate, matches} ->
-        payload =
-          case strategy do
-            :all -> %{candidate: candidate, matches: matches, match: hd(matches)}
-            _ -> %{candidate: candidate, match: hd(matches)}
-          end
+  def select(rules, candidates, opts) when is_list(rules) and is_list(candidates) do
+    strategy = Keyword.get(opts, :strategy, :best)
+    ctx = context(opts)
 
-        [payload]
-    end)
+    select_loop(candidates, rules, nil, ctx, strategy, [])
+  end
+
+  defp select_loop([], _rules, _ruleset, _ctx, _strategy, acc), do: Enum.reverse(acc)
+
+  defp select_loop([candidate | rest], rules, ruleset, ctx, strategy, acc) do
+    normalized = if ruleset, do: Ruleset.normalize(ruleset, candidate), else: candidate
+    {:ok, matches} = match_with_context(rules, normalized, ctx)
+
+    acc =
+      case matches do
+        [] ->
+          acc
+
+        [best | _] ->
+          payload =
+            case strategy do
+              :all -> %{candidate: candidate, matches: matches, match: best}
+              _ -> %{candidate: candidate, match: best}
+            end
+
+          [payload | acc]
+      end
+
+    select_loop(rest, rules, ruleset, ctx, strategy, acc)
   end
 
   @doc "Shorthand for `Rule.new/1`."

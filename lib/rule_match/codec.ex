@@ -397,48 +397,55 @@ defmodule RuleMatch.Codec do
   entry with a `"categories"` list.
   """
   @spec rosters_to_map(Roster.t()) :: map()
+  def rosters_to_map(book) when map_size(book) == 0, do: %{}
+
   def rosters_to_map(book) do
     Map.new(book, fn {name, table} ->
-      entries =
-        table
-        |> Enum.group_by(
-          fn {{member, _category}, cell} ->
-            {member, cell.effective_on, cell.terminates_on, cell.meta}
-          end,
-          fn {{_member, category}, _cell} -> category end
-        )
-        |> Enum.map(fn {{member, from, to, meta}, categories} ->
-          %{
-            "member" => member,
-            "categories" => categories |> Enum.map(&category_to_json/1) |> Enum.sort(),
-            "effective_on" => to_json_value(from)
-          }
-          |> put_unless("terminates_on", to_json_value(to), nil)
-          |> put_unless("meta", to_json_value(meta), %{})
-        end)
-        |> Enum.sort_by(&{&1["member"], &1["categories"]})
-
-      {to_string(name), entries}
+      {to_string(name), roster_table_to_list(table)}
     end)
+  end
+
+  @doc false
+  def roster_table_to_list(table) when map_size(table) == 0, do: []
+
+  def roster_table_to_list(table) do
+    table
+    |> Enum.group_by(
+      fn {{member, _category}, cell} ->
+        {member, cell.effective_on, cell.terminates_on, cell.meta}
+      end,
+      fn {{_member, category}, _cell} -> category end
+    )
+    |> Enum.map(fn {{member, from, to, meta}, categories} ->
+      %{
+        "member" => member,
+        "categories" => categories |> Enum.map(&category_to_json/1) |> Enum.sort(),
+        "effective_on" => to_json_value(from)
+      }
+      |> put_unless("terminates_on", to_json_value(to), nil)
+      |> put_unless("meta", to_json_value(meta), %{})
+    end)
+    |> Enum.sort_by(&{&1["member"], &1["categories"]})
   end
 
   @doc "A roster book from its map form."
   @spec rosters_from_map(map()) :: Roster.t()
-  def rosters_from_map(%{} = map) do
-    Enum.reduce(map, Roster.new(), fn {name, entries}, book ->
-      name = to_string(name)
-      book = Map.put_new(book, name, %{})
+  def rosters_from_map(map) when is_map(map) and map_size(map) == 0, do: %{}
 
-      entries
-      |> list!("roster #{inspect(name)}")
-      |> Enum.reduce(book, &put_roster_entry(&2, name, &1))
+  def rosters_from_map(%{} = map) do
+    Map.new(map, fn {name, entries} ->
+      name = to_string(name)
+      table = build_roster_table(list!(entries, "roster #{inspect(name)}"), name, %{})
+      {name, table}
     end)
   end
 
   def rosters_from_map(other),
     do: raise(ArgumentError, "rosters must be an object, got: #{inspect(other)}")
 
-  defp put_roster_entry(book, name, %{} = entry) do
+  defp build_roster_table([], _name, table), do: table
+
+  defp build_roster_table([%{} = entry | rest], name, table) do
     member = string!(required!(entry, "member"), "roster member")
 
     categories =
@@ -454,20 +461,36 @@ defmodule RuleMatch.Codec do
                 "roster entry for #{inspect(member)} needs \"category\" or \"categories\""
       end
 
-    opts = [
+    cell = %{
       effective_on: date!(Map.get(entry, "effective_on")),
       terminates_on: date!(Map.get(entry, "terminates_on")),
       meta: Map.get(entry, "meta", %{})
-    ]
+    }
 
-    Enum.reduce(categories, book, fn category, acc ->
-      Roster.put(acc, name, member, category_from_json(category), opts)
-    end)
+    member_key = Comparison.fold_trim(member)
+    table = put_roster_categories(categories, member_key, cell, table)
+    build_roster_table(rest, name, table)
   end
 
-  defp put_roster_entry(_book, name, other) do
+  defp build_roster_table([other | _], name, _table) do
     raise ArgumentError, "roster #{inspect(name)} entry must be an object, got: #{inspect(other)}"
   end
+
+  defp put_roster_categories([], _member_key, _cell, table), do: table
+
+  defp put_roster_categories([category | rest], member_key, cell, table) do
+    cat_key = normalize_roster_category(category_from_json(category))
+    put_roster_categories(rest, member_key, cell, Map.put(table, {member_key, cat_key}, cell))
+  end
+
+  defp normalize_roster_category(:any), do: :any
+  defp normalize_roster_category(nil), do: nil
+  defp normalize_roster_category(v) when is_binary(v), do: Comparison.fold_trim(v)
+
+  defp normalize_roster_category(v) when is_atom(v),
+    do: v |> Atom.to_string() |> Comparison.fold_trim()
+
+  defp normalize_roster_category(v), do: v
 
   defp category_to_json(:any), do: @any_category
   defp category_to_json(category), do: to_json_value(category)
@@ -521,16 +544,22 @@ defmodule RuleMatch.Codec do
       if Enum.all?(pairs, fn {_k, v} ->
            scalar?(v) or (is_list(v) and Enum.all?(v, &scalar?/1))
          end) do
-        line =
-          IO.iodata_to_binary([
-            "{",
-            pairs
-            |> Enum.map(fn {k, v} -> [JSON.encode!(k), ": ", JSON.encode!(v)] end)
-            |> Enum.intersperse(", "),
-            "}"
-          ])
+        iodata = [
+          "{",
+          pairs
+          |> Enum.map(fn {k, v} ->
+            [JSON.encode_to_iodata!(k), ": ", JSON.encode_to_iodata!(v)]
+          end)
+          |> Enum.intersperse(", "),
+          "}"
+        ]
 
-        if String.length(line) + indent * 2 <= @inline_width, do: line
+        if IO.iodata_length(iodata) + indent * 2 <= @inline_width do
+          iodata
+        else
+          line = IO.iodata_to_binary(iodata)
+          if String.length(line) + indent * 2 <= @inline_width, do: line
+        end
       end
 
     inline || pretty_block(pairs, indent)
@@ -540,7 +569,7 @@ defmodule RuleMatch.Codec do
 
   defp pretty(list, indent) when is_list(list) do
     if Enum.all?(list, &scalar?/1) and length(list) <= 12 do
-      ["[", list |> Enum.map(&JSON.encode!/1) |> Enum.intersperse(", "), "]"]
+      ["[", list |> Enum.map(&JSON.encode_to_iodata!/1) |> Enum.intersperse(", "), "]"]
     else
       pad = String.duplicate("  ", indent + 1)
       items = list |> Enum.map(&[pad, pretty(&1, indent + 1)]) |> Enum.intersperse(",\n")
@@ -548,14 +577,14 @@ defmodule RuleMatch.Codec do
     end
   end
 
-  defp pretty(value, _indent), do: JSON.encode!(value)
+  defp pretty(value, _indent), do: JSON.encode_to_iodata!(value)
 
   defp pretty_block(pairs, indent) do
     pad = String.duplicate("  ", indent + 1)
 
     entries =
       pairs
-      |> Enum.map(fn {k, v} -> [pad, JSON.encode!(k), ": ", pretty(v, indent + 1)] end)
+      |> Enum.map(fn {k, v} -> [pad, JSON.encode_to_iodata!(k), ": ", pretty(v, indent + 1)] end)
       |> Enum.intersperse(",\n")
 
     ["{\n", entries, "\n", String.duplicate("  ", indent), "}"]

@@ -13,7 +13,36 @@ defmodule RuleMatch.Reading do
   @spec fingerprint(Ruleset.t(), Rule.t()) :: String.t()
   def fingerprint(%Ruleset{} = ruleset, %Rule{} = rule) do
     "sha256:" <>
-      Base.encode16(:crypto.hash(:sha256, canonical(document(ruleset, rule))), case: :lower)
+      Base.encode16(
+        :crypto.hash(:sha256, canonical_iodata(document(ruleset, rule, nil, nil))),
+        case: :lower
+      )
+  end
+
+  @doc false
+  def seal_all(%Ruleset{rules: rules} = ruleset) do
+    norm = %{
+      "dates" => normalize_list(ruleset.normalize.dates),
+      "downcase" => normalize_list(ruleset.normalize.downcase)
+    }
+
+    {sealed_rev, _cache} =
+      Enum.reduce(rules, {[], %{}}, fn rule, {acc, cache} ->
+        if present?(rule.reading) do
+          {rosters_map, cache} = resolve_rosters(ruleset.rosters, rule.conditions, cache)
+          doc = document(ruleset, rule, norm, rosters_map)
+
+          fp =
+            "sha256:" <>
+              Base.encode16(:crypto.hash(:sha256, canonical_iodata(doc)), case: :lower)
+
+          {[%{rule | reading_fingerprint: fp} | acc], cache}
+        else
+          {[%{rule | reading: nil, reading_fingerprint: nil} | acc], cache}
+        end
+      end)
+
+    %{ruleset | rules: Enum.reverse(sealed_rev)}
   end
 
   @spec status(Ruleset.t(), Rule.t()) :: status()
@@ -33,24 +62,46 @@ defmodule RuleMatch.Reading do
   defp present_fingerprint?(value) when is_binary(value), do: value != ""
   defp present_fingerprint?(_), do: false
 
-  defp document(ruleset, rule) do
-    doc = %{
-      "conditions" => Enum.map(rule.conditions, &Codec.condition_to_map/1),
-      "normalize" => %{
-        "dates" => normalize_list(ruleset.normalize.dates),
-        "downcase" => normalize_list(ruleset.normalize.downcase)
-      },
-      "outcome" => Codec.to_json_value(rule.outcome),
-      "priority" => rule.priority,
-      "rosters" =>
+  defp resolve_rosters(book, conditions, cache) do
+    names = roster_names(conditions)
+
+    Enum.reduce(names, {%{}, cache}, fn name, {out, c} ->
+      case Map.fetch(c, name) do
+        {:ok, encoded_val} ->
+          {Map.put(out, name, encoded_val), c}
+
+        :error ->
+          val = roster_value(book, name)
+          encoded_val = {:raw_json, IO.iodata_to_binary(encode(val))}
+          {Map.put(out, name, encoded_val), Map.put(c, name, encoded_val)}
+      end
+    end)
+  end
+
+  defp document(ruleset, rule, norm_cached, rosters_cached) do
+    norm =
+      norm_cached ||
+        %{
+          "dates" => normalize_list(ruleset.normalize.dates),
+          "downcase" => normalize_list(ruleset.normalize.downcase)
+        }
+
+    rosters =
+      rosters_cached ||
         Map.new(roster_names(rule.conditions), fn name ->
           {name, roster_value(ruleset.rosters, name)}
         end)
+
+    doc = %{
+      "conditions" => Enum.map(rule.conditions, &Codec.condition_to_map/1),
+      "normalize" => norm,
+      "outcome" => Codec.to_json_value(rule.outcome),
+      "priority" => rule.priority,
+      "rosters" => rosters
     }
 
     if ruleset.format == 2 do
       deps = RuleMatch.Derived.dependencies(ruleset, rule)
-
       pins = deps.functions
 
       doc
@@ -83,23 +134,26 @@ defmodule RuleMatch.Reading do
   defp roster_names(_), do: []
 
   defp roster_value(book, name) do
-    if Map.has_key?(book, name) do
-      book
-      |> Codec.rosters_to_map()
-      |> Map.fetch!(name)
-      |> Enum.sort_by(&entry_sort_key/1)
-    else
-      nil
+    case Map.fetch(book, name) do
+      {:ok, table} ->
+        table
+        |> Codec.roster_table_to_list()
+        |> Enum.sort_by(&entry_sort_key/1)
+
+      :error ->
+        nil
     end
   end
 
   defp entry_sort_key(entry) do
+    meta = Map.get(entry, "meta", %{})
+
     {
       entry["member"],
       date_key(entry["effective_on"]),
       date_key(Map.get(entry, "terminates_on")),
       entry["categories"],
-      canonical(Map.get(entry, "meta", %{})),
+      if(meta == %{}, do: "{}", else: canonical(meta)),
       canonical(entry)
     }
   end
@@ -110,24 +164,45 @@ defmodule RuleMatch.Reading do
   @doc false
   def canonical(value), do: IO.iodata_to_binary(encode(value))
 
-  defp encode(%{} = map) do
-    pairs =
-      map
-      |> Enum.map(fn {key, item} -> {to_string(key), item} end)
-      |> Enum.sort_by(&elem(&1, 0))
+  @doc false
+  def canonical_iodata(value), do: encode(value)
 
-    [
-      "{",
-      pairs
-      |> Enum.map(fn {key, item} -> [JSON.encode!(key), ":", encode(item)] end)
-      |> Enum.intersperse(","),
-      "}"
-    ]
+  defp encode({:raw_json, bin}), do: bin
+  defp encode(%{} = map) when map_size(map) == 0, do: "{}"
+
+  defp encode(%{} = map) do
+    pairs = :lists.keysort(1, map_to_string_pairs(map))
+    ["{", encode_pairs(pairs), "}"]
   end
+
+  defp encode([]), do: "[]"
 
   defp encode(list) when is_list(list) do
-    ["[", list |> Enum.map(&encode/1) |> Enum.intersperse(","), "]"]
+    ["[", encode_list(list), "]"]
   end
 
-  defp encode(value), do: JSON.encode!(value)
+  defp encode(value), do: JSON.encode_to_iodata!(value)
+
+  defp map_to_string_pairs(map) do
+    do_map_pairs(:maps.next(:maps.iterator(map)), [])
+  end
+
+  defp do_map_pairs(:none, acc), do: acc
+
+  defp do_map_pairs({k, v, iter}, acc) when is_binary(k) do
+    do_map_pairs(:maps.next(iter), [{k, v} | acc])
+  end
+
+  defp do_map_pairs({k, v, iter}, acc) do
+    do_map_pairs(:maps.next(iter), [{to_string(k), v} | acc])
+  end
+
+  defp encode_pairs([{k, v}]), do: [JSON.encode_to_iodata!(k), ":", encode(v)]
+
+  defp encode_pairs([{k, v} | rest]) do
+    [JSON.encode_to_iodata!(k), ":", encode(v), "," | encode_pairs(rest)]
+  end
+
+  defp encode_list([item]), do: [encode(item)]
+  defp encode_list([item | rest]), do: [encode(item), "," | encode_list(rest)]
 end

@@ -1,11 +1,36 @@
 defmodule RuleMatch.SafeCodec do
   @moduledoc false
 
-  alias RuleMatch.{Codec, Composition, Contract, Derived, Expression, Rule, Ruleset, SafeDocument}
+  alias RuleMatch.{
+    Codec,
+    Comparison,
+    Composition,
+    Contract,
+    Derived,
+    Expression,
+    Rule,
+    Ruleset,
+    SafeDocument
+  }
+
   import RuleMatch.SafeDocument, only: [pointer: 2]
 
-  @root ~w(format name version description normalize rules rosters meta)
-  @rule ~w(id priority description tags conditions outcome meta reading reading_fingerprint)
+  @root_f1 ~w(format name version description normalize rules rosters meta)
+  @root_f2 @root_f1 ++ ~w(strategy composition derived formulas)
+  @root_f1_keys Map.new(@root_f1, &{&1, true})
+  @root_f2_keys Map.new(@root_f2, &{&1, true})
+
+  @rule_f1 ~w(id priority description tags conditions outcome meta reading reading_fingerprint)
+  @rule_f2 ["stop_processing" | @rule_f1]
+  @rule_f1_keys Map.new(@rule_f1, &{&1, true})
+  @rule_f2_keys Map.new(@rule_f2, &{&1, true})
+
+  @normalize_keys Map.new(~w(dates downcase), &{&1, true})
+  @roster_entry_keys Map.new(
+                       ~w(member category categories effective_on terminates_on meta),
+                       &{&1, true}
+                     )
+
   @groups %{"all" => :all, "any" => :any, "none" => :none}
   @shapes Enum.into(
             [
@@ -27,11 +52,26 @@ defmodule RuleMatch.SafeCodec do
             %{}
           )
 
+  @shape_allowed_keys Map.new(@shapes, fn {op, keys} ->
+                        {op, Map.new(["op" | keys], &{&1, true})}
+                      end)
+
+  @shape_fields Map.new(@shapes, fn
+                  {"roster", _keys} ->
+                    {"roster", []}
+
+                  {op, keys} ->
+                    {op, Enum.filter(keys, &(&1 == "field" or String.ends_with?(&1, "_field")))}
+                end)
+
   def operators,
     do: Enum.sort(Map.keys(@shapes) -- if(Expression.available?(), do: [], else: ["expr"]))
 
   def from_json(json, contract) do
-    with {:ok, doc} <- SafeDocument.decode(json, contract.limits), do: from_map(doc, contract)
+    with {:ok, doc} <- SafeDocument.decode_and_validate(json, contract.limits),
+         {:error, errors} <- build(doc, contract) do
+      Contract.diagnostics(errors, contract.limits.errors)
+    end
   end
 
   def from_map(doc, contract) do
@@ -49,7 +89,6 @@ defmodule RuleMatch.SafeCodec do
     derived = Map.get(doc, "derived", %{})
     formulas = Map.get(doc, "formulas", false)
     strategy = Map.get(doc, "strategy", "best")
-    extra = if format == 2, do: ~w(strategy composition derived formulas), else: []
 
     rule_errors =
       cond do
@@ -60,9 +99,7 @@ defmodule RuleMatch.SafeCodec do
           error("/rules", :rule_limit)
 
         true ->
-          for {rule, i} <- Enum.with_index(rules),
-              not is_map(rule),
-              do: %{pointer: "/rules/#{i}", code: :expected_object}
+          non_map_rule_errors(rules, 0, [])
       end
 
     shape =
@@ -79,19 +116,38 @@ defmodule RuleMatch.SafeCodec do
           {:error, errors} -> {%{contract | formulas: formulas}, nil, errors}
         end
 
-      context = %{contract: effective, format: format, strategy: strategy, rosters: rosters}
+      op_set =
+        case effective.operators do
+          :any -> :any
+          list when is_list(list) -> Map.new(list, &{&1, true})
+        end
+
+      context = %{
+        contract: effective,
+        operators: op_set,
+        format: format,
+        rule_keys: if(format == 2, do: @rule_f2_keys, else: @rule_f1_keys),
+        strategy: strategy,
+        rosters: rosters,
+        expr_fields: Expression.typed_fields(effective.inputs),
+        expr_available?: Expression.available?()
+      }
+
       {decoded, errors} = decode_rules(rules, context)
+      root_keys = if format == 2, do: @root_f2_keys, else: @root_f1_keys
 
       errors =
-        compilation_errors ++
-          errors ++
-          unknown(doc, @root ++ extra, "") ++
-          optional(doc, "", ~w(name version description), &is_binary/1) ++
-          optional(doc, "", ["meta"], &is_map/1) ++
-          check(strategy in ["all", "best"], "/strategy") ++
-          check(strategy == "all" or is_nil(doc["composition"]), "/composition", :requires_all) ++
-          Composition.validate(doc["composition"], contract.reducers) ++
-          normalization(normalize, contract) ++ roster_errors(rosters, contract.limits.bytes)
+        append(compilation_errors, errors)
+        |> prepend_errors(unknown(doc, root_keys, ""))
+        |> prepend_errors(optional(doc, "", ~w(name version description), &is_binary/1))
+        |> prepend_errors(optional(doc, "", ["meta"], &is_map/1))
+        |> prepend_errors(check(strategy in ["all", "best"], "/strategy"))
+        |> prepend_errors(
+          check(strategy == "all" or is_nil(doc["composition"]), "/composition", :requires_all)
+        )
+        |> prepend_errors(Composition.validate(doc["composition"], contract.reducers))
+        |> prepend_errors(normalization(normalize, contract))
+        |> prepend_errors(roster_errors(rosters, contract.limits.bytes))
 
       if errors == [] do
         ruleset = %Ruleset{
@@ -124,138 +180,246 @@ defmodule RuleMatch.SafeCodec do
 
   defp build(_, _), do: {:error, error("", :expected_object)}
 
+  defp non_map_rule_errors([], _idx, acc), do: Enum.reverse(acc)
+
+  defp non_map_rule_errors([rule | rest], idx, acc) when is_map(rule),
+    do: non_map_rule_errors(rest, idx + 1, acc)
+
+  defp non_map_rule_errors([_ | rest], idx, acc),
+    do:
+      non_map_rule_errors(rest, idx + 1, [
+        %{pointer: "/rules/#{idx}", code: :expected_object} | acc
+      ])
+
   defp decode_rules(rules, context) do
-    {decoded, {_, errors}} =
-      rules
-      |> Enum.with_index()
-      |> Enum.map_reduce({MapSet.new(), []}, fn {rule, i}, {seen, acc} ->
-        path = "/rules/#{i}"
-        id = rule["id"]
-        stop = Map.get(rule, "stop_processing", false)
-        outcome = Map.get(rule, "outcome", %{})
-        extra = if context.format == 2, do: ["stop_processing"], else: []
-
-        {conditions, errors} =
-          conditions(Map.get(rule, "conditions", []), path <> "/conditions", context)
-
-        errors =
-          errors ++
-            unknown(rule, @rule ++ extra, path) ++
-            check(identifier?(id), path <> "/id", :invalid_id) ++
-            check(not MapSet.member?(seen, id), path <> "/id", :duplicate_id) ++
-            check(
-              is_boolean(stop) and (not stop or context.strategy == "all"),
-              path <> "/stop_processing"
-            ) ++
-            optional(rule, path, ["priority"], &is_integer/1) ++
-            optional(rule, path, ["meta"], &is_map/1) ++
-            optional(
-              rule,
-              path,
-              ~w(description reading reading_fingerprint),
-              &(is_nil(&1) or is_binary(&1))
-            ) ++
-            optional(
-              rule,
-              path,
-              ["tags"],
-              &(is_list(&1) and Enum.all?(&1, fn tag -> is_binary(tag) end))
-            ) ++
-            outcome_errors(outcome, context.contract, path <> "/outcome")
-
-        decoded =
-          if errors == [] do
-            reading = if identifier?(rule["reading"]), do: rule["reading"]
-
-            %Rule{
-              id: id,
-              conditions: conditions,
-              outcome: outcome,
-              priority: Map.get(rule, "priority", 0),
-              description: rule["description"],
-              reading: reading,
-              reading_fingerprint:
-                if(reading && rule["reading_fingerprint"] != "", do: rule["reading_fingerprint"]),
-              tags: Map.get(rule, "tags", []),
-              meta: Map.get(rule, "meta", %{}),
-              stop_processing: stop
-            }
-          end
-
-        {decoded, {MapSet.put(seen, id), errors ++ acc}}
-      end)
-
-    {decoded, errors}
+    do_decode_rules(rules, 0, context, %{}, %{}, [], [])
   end
+
+  defp do_decode_rules([], _i, _context, _seen, _expr_cache, decoded_rev, errors) do
+    {Enum.reverse(decoded_rev), errors}
+  end
+
+  defp do_decode_rules([rule | rest], i, context, seen, expr_cache, decoded_rev, acc_errors) do
+    path = "/rules/#{i}"
+    id = rule["id"]
+    stop = Map.get(rule, "stop_processing", false)
+    outcome = Map.get(rule, "outcome", %{})
+
+    {conds, cond_errors, expr_cache} =
+      conditions(Map.get(rule, "conditions", []), path <> "/conditions", context, expr_cache)
+
+    errors =
+      cond_errors
+      |> prepend_errors(unknown(rule, context.rule_keys, path))
+      |> prepend_errors(check(identifier?(id), path <> "/id", :invalid_id))
+      |> prepend_errors(check(not :maps.is_key(id, seen), path <> "/id", :duplicate_id))
+      |> prepend_errors(
+        check(
+          is_boolean(stop) and (not stop or context.strategy == "all"),
+          path <> "/stop_processing"
+        )
+      )
+      |> prepend_errors(check_optional_rule_fields(rule, path))
+      |> prepend_errors(outcome_errors(outcome, context.contract, path <> "/outcome"))
+
+    decoded =
+      if errors == [] do
+        reading = if identifier?(rule["reading"]), do: rule["reading"]
+
+        %Rule{
+          id: id,
+          conditions: conds,
+          outcome: outcome,
+          priority: Map.get(rule, "priority", 0),
+          description: rule["description"],
+          reading: reading,
+          reading_fingerprint:
+            if(reading && rule["reading_fingerprint"] != "", do: rule["reading_fingerprint"]),
+          tags: Map.get(rule, "tags", []),
+          meta: Map.get(rule, "meta", %{}),
+          stop_processing: stop
+        }
+      end
+
+    do_decode_rules(
+      rest,
+      i + 1,
+      context,
+      Map.put(seen, id, true),
+      expr_cache,
+      [decoded | decoded_rev],
+      append(errors, acc_errors)
+    )
+  end
+
+  defp check_optional_rule_fields(rule, path) do
+    acc = []
+
+    acc =
+      case Map.fetch(rule, "priority") do
+        :error -> acc
+        {:ok, v} when is_integer(v) -> acc
+        _ -> [%{pointer: path <> "/priority", code: :invalid_value} | acc]
+      end
+
+    acc =
+      case Map.fetch(rule, "meta") do
+        :error -> acc
+        {:ok, v} when is_map(v) -> acc
+        _ -> [%{pointer: path <> "/meta", code: :invalid_value} | acc]
+      end
+
+    acc = check_opt_str_or_nil(rule, "description", path, acc)
+    acc = check_opt_str_or_nil(rule, "reading", path, acc)
+    acc = check_opt_str_or_nil(rule, "reading_fingerprint", path, acc)
+
+    case Map.fetch(rule, "tags") do
+      :error ->
+        acc
+
+      {:ok, tags} when is_list(tags) ->
+        if Enum.all?(tags, &is_binary/1) do
+          acc
+        else
+          [%{pointer: path <> "/tags", code: :invalid_value} | acc]
+        end
+
+      _ ->
+        [%{pointer: path <> "/tags", code: :invalid_value} | acc]
+    end
+  end
+
+  defp check_opt_str_or_nil(rule, key, path, acc) do
+    case Map.fetch(rule, key) do
+      :error -> acc
+      {:ok, nil} -> acc
+      {:ok, v} when is_binary(v) -> acc
+      _ -> [%{pointer: path <> "/" <> key, code: :invalid_value} | acc]
+    end
+  end
+
+  defp outcome_errors(value, %{outcomes: :any}, _path) when is_map(value), do: []
 
   defp outcome_errors(value, contract, path) when is_map(value),
     do: Contract.outcome_errors(value, contract, path)
 
   defp outcome_errors(_, _, path), do: error(path, :expected_object)
 
-  defp conditions(items, path, context) when is_list(items) do
-    items
-    |> Enum.with_index()
-    |> Enum.map_reduce([], fn {item, i}, acc ->
-      {node, errors} = condition(item, pointer(path, i), context)
-      {node, errors ++ acc}
-    end)
+  defp conditions(items, path, context, cache) when is_list(items) do
+    do_conditions(items, 0, path, context, cache, [], [])
   end
 
-  defp conditions(_, path, _), do: {nil, error(path, :expected_array)}
+  defp conditions(_, path, _, cache), do: {nil, error(path, :expected_array), cache}
 
-  defp condition(%{"op" => op} = item, path, context) when is_map_key(@shapes, op) do
-    contract = context.contract
-    allowed = contract.operators == :any or op in contract.operators
+  defp do_conditions([], _i, _path, _context, cache, nodes_rev, acc_errors) do
+    {Enum.reverse(nodes_rev), acc_errors, cache}
+  end
+
+  defp do_conditions([item | rest], i, path, context, cache, nodes_rev, acc_errors) do
+    {node, errors, cache} = condition(item, path <> "/" <> Integer.to_string(i), context, cache)
+
+    do_conditions(
+      rest,
+      i + 1,
+      path,
+      context,
+      cache,
+      [node | nodes_rev],
+      append(errors, acc_errors)
+    )
+  end
+
+  defp condition(%{"op" => op} = item, path, context, cache) when is_map_key(@shapes, op) do
+    allowed = context.operators == :any or :maps.is_key(op, context.operators)
 
     if allowed and (op != "expr" or context.format == 2) do
-      fields = Enum.filter(@shapes[op], &(&1 == "field" or String.ends_with?(&1, "_field")))
-      fields = if op == "roster", do: [], else: fields
+      contract = context.contract
+      allowed_keys = Map.fetch!(@shape_allowed_keys, op)
+      fields = Map.fetch!(@shape_fields, op)
 
       errors =
-        unknown(item, ["op" | @shapes[op]], path) ++
-          Enum.flat_map(fields, &input(item[&1], contract, pointer(path, &1)))
+        unknown(item, allowed_keys, path)
+        |> check_fields(fields, item, contract, path)
 
-      {result, other} = node(op, item, path, context)
-      {result, errors ++ other}
+      {result, other, cache} = node(op, item, path, context, cache)
+      {result, append(errors, other), cache}
     else
-      {nil, error(path <> "/op", :operator_not_allowed)}
+      {nil, error(path <> "/op", :operator_not_allowed), cache}
     end
   end
 
-  defp condition(%{}, path, _), do: {nil, error(path <> "/op", :unsupported_operator)}
-  defp condition(_, path, _), do: {nil, error(path, :expected_object)}
+  defp condition(%{}, path, _, cache),
+    do: {nil, error(path <> "/op", :unsupported_operator), cache}
 
-  defp node(op, item, path, context) when is_map_key(@groups, op) do
-    {nodes, errors} = conditions(item["conditions"], path <> "/conditions", context)
-    {{@groups[op], nodes}, errors}
+  defp condition(_, path, _, cache), do: {nil, error(path, :expected_object), cache}
+
+  defp check_fields(acc, [], _item, _contract, _path), do: acc
+
+  defp check_fields(acc, [field_key | rest], item, contract, path) do
+    val = Map.get(item, field_key)
+
+    acc =
+      if identifier?(val) and (contract.inputs == :any or :maps.is_key(val, contract.inputs)) do
+        acc
+      else
+        [%{pointer: path <> "/" <> field_key, code: :unknown_input} | acc]
+      end
+
+    check_fields(acc, rest, item, contract, path)
   end
 
-  defp node("not", item, path, context) do
-    {child, errors} = condition(item["condition"], path <> "/condition", context)
-    {{:not, child}, errors}
+  defp node(op, item, path, context, cache) when is_map_key(@groups, op) do
+    {nodes, errors, cache} = conditions(item["conditions"], path <> "/conditions", context, cache)
+    {{Map.fetch!(@groups, op), nodes}, errors, cache}
   end
 
-  defp node("expr", item, path, context) do
+  defp node("not", item, path, context, cache) do
+    {child, errors, cache} = condition(item["condition"], path <> "/condition", context, cache)
+    {{:not, child}, errors, cache}
+  end
+
+  defp node("expr", item, path, context, cache) do
     version = Map.get(item, "language_version", Expression.version())
+    source = item["expression"]
 
-    if identifier?(item["expression"]) do
-      case Expression.compile(item["expression"], version, context.contract) do
+    if identifier?(source) do
+      cache_key = {source, version}
+
+      {compiled, cache} =
+        case Map.fetch(cache, cache_key) do
+          {:ok, hit} ->
+            {hit, cache}
+
+          :error ->
+            res =
+              Expression.compile_prepared(
+                source,
+                version,
+                context.expr_fields,
+                context.contract.functions,
+                :boolean,
+                context.expr_available?
+              )
+
+            {res, Map.put(cache, cache_key, res)}
+        end
+
+      case compiled do
         {:ok, program} ->
-          {{:expr, program}, []}
+          {{:expr, program}, [], cache}
 
         {:error, detail} when is_map(detail) ->
-          {nil, [Map.put(detail, :pointer, path <> "/expression")]}
+          {nil, [Map.put(detail, :pointer, path <> "/expression")], cache}
 
         {:error, code} ->
-          {nil, error(path <> "/expression", code)}
+          {nil, error(path <> "/expression", code), cache}
       end
     else
-      {nil, error(path <> "/expression", :invalid_expression)}
+      {nil, error(path <> "/expression", :invalid_expression), cache}
     end
   end
 
-  defp node("pred", item, path, context) do
+  defp node("pred", item, path, context, cache) do
     name = item["name"]
     args = Map.get(item, "args", [])
 
@@ -270,10 +434,10 @@ defmodule RuleMatch.SafeCodec do
           error(path <> "/name", :unknown_predicate)
       end
 
-    {{:pred, name, args}, errors}
+    {{:pred, name, args}, errors, cache}
   end
 
-  defp node("roster", item, path, context) do
+  defp node("roster", item, path, context, cache) do
     category = if Map.has_key?(item, "category"), do: [], else: [{"category_field", "category"}]
     fields = [{"member_field", "member_id"}, {"as_of_field", "as_of"} | category]
 
@@ -292,25 +456,29 @@ defmodule RuleMatch.SafeCodec do
           input(Map.get(item, key, default), context.contract, pointer(path, key))
         end)
 
-    if errors == [], do: {Codec.condition_from_map(item), []}, else: {nil, errors}
+    if errors == [], do: {Codec.condition_from_map(item), [], cache}, else: {nil, errors, cache}
   end
 
   # Only validated leaf shapes reach the native tuple decoder. Compound
   # children and regex cannot bypass the operator allowlist through it.
-  defp node(op, item, path, context) do
+  defp node(op, item, path, context, cache) do
     errors =
       cond do
         op in ~w(eq neq has) ->
-          check(Map.has_key?(item, "value"), path <> "/value", :required)
+          if :maps.is_key("value", item), do: [], else: error(path <> "/value", :required)
 
         op in ~w(in not_in has_any has_all) ->
-          check(is_list(item["values"]), path <> "/values", :expected_array)
+          if is_list(item["values"]), do: [], else: error(path <> "/values", :expected_array)
 
         op in ~w(contains starts_with ends_with) ->
-          check(is_binary(item["value"]), path <> "/value")
+          if is_binary(item["value"]), do: [], else: error(path <> "/value", :invalid_value)
 
         op in ~w(gt gte lt lte) ->
-          check(is_number(item["value"]) or is_binary(item["value"]), path <> "/value")
+          val = item["value"]
+
+          if is_number(val) or is_binary(val),
+            do: [],
+            else: error(path <> "/value", :invalid_value)
 
         op in ~w(timestamp length compare_fields) ->
           check(item["comparison"] in ~w(eq neq gt gte lt lte), path <> "/comparison") ++
@@ -320,7 +488,7 @@ defmodule RuleMatch.SafeCodec do
             ) ++
             check(
               op != "timestamp" or
-                (is_binary(item["value"]) and RuleMatch.Comparison.valid_timestamp?(item["value"])),
+                (is_binary(item["value"]) and Comparison.valid_timestamp?(item["value"])),
               path <> "/value"
             )
 
@@ -332,7 +500,7 @@ defmodule RuleMatch.SafeCodec do
           check(Map.has_key?(item, "from"), path <> "/from", :required) ++
             check(Map.has_key?(item, "to"), path <> "/to", :required) ++
             check(
-              RuleMatch.Comparison.interval?(item["from"], item["to"]),
+              Comparison.interval?(item["from"], item["to"]),
               path,
               :invalid_interval
             )
@@ -343,7 +511,7 @@ defmodule RuleMatch.SafeCodec do
 
           check(
             (Map.has_key?(item, "from") or Map.has_key?(item, "to")) and
-              RuleMatch.Comparison.interval?(item["from"], item["to"], spec),
+              Comparison.interval?(item["from"], item["to"], spec),
             path
           )
 
@@ -351,15 +519,17 @@ defmodule RuleMatch.SafeCodec do
           []
       end
 
-    if errors == [], do: {Codec.condition_from_map(item), []}, else: {nil, errors}
+    if errors == [], do: {Codec.condition_from_map(item), [], cache}, else: {nil, errors, cache}
   rescue
-    ArgumentError -> {nil, error(path, :invalid_arguments)}
+    ArgumentError -> {nil, error(path, :invalid_arguments), cache}
   end
+
+  defp normalization(spec, _contract) when map_size(spec) == 0, do: []
 
   defp normalization(spec, contract) do
     dates = if is_list(spec["dates"]), do: MapSet.new(spec["dates"]), else: MapSet.new()
 
-    unknown(spec, ~w(dates downcase), "/normalize") ++
+    unknown(spec, @normalize_keys, "/normalize") ++
       Enum.flat_map(Map.take(spec, ~w(dates downcase)), fn {key, values} ->
         path = pointer("/normalize", key)
 
@@ -392,6 +562,8 @@ defmodule RuleMatch.SafeCodec do
 
   # A compact category array expands to one lookup key per member/category.
   # Bound the repeated bytes before folding or constructing any of those keys.
+  defp roster_errors(rosters, _budget) when map_size(rosters) == 0, do: []
+
   defp roster_errors(rosters, budget) do
     {_, errors} =
       Enum.reduce_while(rosters, {budget, []}, fn {name, entries}, {left, errors} ->
@@ -399,13 +571,15 @@ defmodule RuleMatch.SafeCodec do
 
         cost =
           if is_list(entries) do
+            name_len = byte_size(name)
+
             Enum.reduce(entries, 0, fn
               %{"member" => member, "categories" => categories}, total
               when is_binary(member) and is_list(categories) ->
-                total + max(length(categories), 1) * (byte_size(name) + byte_size(member))
+                total + max(length(categories), 1) * (name_len + byte_size(member))
 
               _, total ->
-                total + byte_size(name)
+                total + name_len
             end)
           else
             0
@@ -414,8 +588,10 @@ defmodule RuleMatch.SafeCodec do
         if cost > left do
           {:halt, {0, error(path, :byte_limit) ++ errors}}
         else
-          issues = check(identifier?(name), path, :invalid_id) ++ roster_entries(entries, path)
-          {:cont, {left - cost, issues ++ errors}}
+          issues =
+            append(check(identifier?(name), path, :invalid_id), roster_entries(entries, path))
+
+          {:cont, {left - cost, append(issues, errors)}}
         end
       end)
 
@@ -423,75 +599,126 @@ defmodule RuleMatch.SafeCodec do
   end
 
   defp roster_entries(entries, path) when is_list(entries) do
-    {_, errors} =
-      entries
-      |> Enum.with_index()
-      |> Enum.reduce({MapSet.new(), []}, fn {entry, i}, acc ->
-        roster_entry(entry, pointer(path, i), acc)
-      end)
-
+    {_, errors} = do_roster_entries(entries, 0, path, %{}, [])
     errors
   end
 
   defp roster_entries(_, path), do: error(path, :expected_array)
 
-  defp roster_entry(entry, path, {seen, errors}) when is_map(entry) do
-    categories = Map.get(entry, "categories", [entry["category"]])
-    member = entry["member"]
-    dates = ~w(effective_on terminates_on)
+  defp do_roster_entries([], _i, _path, seen, errors), do: {seen, errors}
+
+  defp do_roster_entries([entry | rest], i, path, seen, errors) do
+    entry_path = path <> "/" <> Integer.to_string(i)
+    {seen, errors} = roster_entry(entry, entry_path, seen, errors)
+    do_roster_entries(rest, i + 1, path, seen, errors)
+  end
+
+  defp roster_entry(entry, path, seen, errors) when is_map(entry) do
+    has_cats? = :maps.is_key("categories", entry)
+    has_cat? = :maps.is_key("category", entry)
+
+    categories =
+      if has_cats?, do: Map.get(entry, "categories"), else: [Map.get(entry, "category")]
+
+    member = Map.get(entry, "member")
+
+    {from_date, from_err} = parse_opt_iso_date(entry, "effective_on", path)
+    {to_date, to_err} = parse_opt_iso_date(entry, "terminates_on", path)
 
     issues =
-      unknown(entry, ~w(member category categories effective_on terminates_on meta), path) ++
-        check(identifier?(member), path <> "/member") ++
+      unknown(entry, @roster_entry_keys, path)
+      |> prepend_errors(check(identifier?(member), path <> "/member"))
+      |> prepend_errors(
         check(
-          Map.has_key?(entry, "categories") != Map.has_key?(entry, "category") and
-            is_list(categories) and categories != [] and Enum.all?(categories, &category?/1),
+          has_cats? != has_cat? and is_list(categories) and categories != [] and
+            Enum.all?(categories, &category?/1),
           path <> "/categories"
-        ) ++
-        optional(entry, path, ["meta"], &is_map/1) ++
-        optional(
-          entry,
-          path,
-          dates,
-          &(is_nil(&1) or (is_binary(&1) and match?({:ok, _}, Date.from_iso8601(&1))))
         )
-
-    if issues == [] do
-      from = entry["effective_on"]
-      until = entry["terminates_on"]
-
-      valid =
-        is_nil(from) or is_nil(until) or
-          Date.compare(Date.from_iso8601!(from), Date.from_iso8601!(until)) == :lt
-
-      member = fold(member)
-
-      Enum.reduce(
-        categories,
-        {seen, check(valid, path, :invalid_interval) ++ errors},
-        fn category, {set, acc} ->
-          key = {member, fold(category)}
-
-          {MapSet.put(set, key),
-           check(not MapSet.member?(set, key), path, :duplicate_cell) ++ acc}
+      )
+      |> prepend_errors(
+        case Map.fetch(entry, "meta") do
+          :error -> []
+          {:ok, v} when is_map(v) -> []
+          _ -> error(path <> "/meta", :invalid_value)
         end
       )
+      |> prepend_errors(from_err)
+      |> prepend_errors(to_err)
+
+    if issues == [] do
+      valid =
+        is_nil(from_date) or is_nil(to_date) or Date.compare(from_date, to_date) == :lt
+
+      errors = if valid, do: errors, else: [%{pointer: path, code: :invalid_interval} | errors]
+      folded_member = Comparison.fold_trim(member)
+      register_roster_cells(categories, folded_member, path, seen, errors)
     else
-      {seen, issues ++ errors}
+      {seen, append(issues, errors)}
     end
   end
 
-  defp roster_entry(_, path, {seen, errors}), do: {seen, error(path, :expected_object) ++ errors}
+  defp roster_entry(_, path, seen, errors),
+    do: {seen, [%{pointer: path, code: :expected_object} | errors]}
+
+  defp parse_opt_iso_date(entry, key, path) do
+    case Map.fetch(entry, key) do
+      :error ->
+        {nil, []}
+
+      {:ok, nil} ->
+        {nil, []}
+
+      {:ok, val} when is_binary(val) ->
+        case Date.from_iso8601(val) do
+          {:ok, date} -> {date, []}
+          _ -> {nil, error(path <> "/" <> key, :invalid_value)}
+        end
+
+      _ ->
+        {nil, error(path <> "/" <> key, :invalid_value)}
+    end
+  end
+
+  defp register_roster_cells([], _member, _path, seen, errors), do: {seen, errors}
+
+  defp register_roster_cells([category | rest], member, path, seen, errors) do
+    key = {member, Comparison.fold_trim(category)}
+
+    if :maps.is_key(key, seen) do
+      register_roster_cells(
+        rest,
+        member,
+        path,
+        seen,
+        [%{pointer: path, code: :duplicate_cell} | errors]
+      )
+    else
+      register_roster_cells(rest, member, path, Map.put(seen, key, true), errors)
+    end
+  end
 
   # A padded wildcard becomes an ordinary star cell on import but a wildcard on export.
-  defp category?(value), do: identifier?(value) and (value == "*" or fold(value) != "*")
-  defp fold(value), do: value |> String.trim() |> String.downcase()
-  defp identifier?(value), do: is_binary(value) and String.trim(value) != ""
+  defp category?(value),
+    do: identifier?(value) and (value == "*" or Comparison.fold_trim(value) != "*")
 
-  defp unknown(map, keys, path) do
-    for key <- Map.keys(map),
-        key not in keys,
-        do: %{pointer: pointer(path, key), code: :unknown_key}
+  defp identifier?(value) when is_binary(value), do: Comparison.fast_trim(value) != ""
+  defp identifier?(_), do: false
+
+  defp unknown(map, allowed_keys, path) do
+    collect_unknown(:maps.next(:maps.iterator(map)), allowed_keys, path, [])
+  end
+
+  defp collect_unknown(:none, _allowed, _path, acc), do: acc
+
+  defp collect_unknown({key, _v, iter}, allowed, path, acc) do
+    acc =
+      if :maps.is_key(key, allowed) do
+        acc
+      else
+        [%{pointer: pointer(path, key), code: :unknown_key} | acc]
+      end
+
+    collect_unknown(:maps.next(iter), allowed, path, acc)
   end
 
   defp optional(map, path, keys, valid?) do
@@ -500,6 +727,14 @@ defmodule RuleMatch.SafeCodec do
         not valid?.(map[key]),
         do: %{pointer: pointer(path, key), code: :invalid_value}
   end
+
+  defp append([], right), do: right
+  defp append(left, []), do: left
+  defp append(left, right), do: left ++ right
+
+  defp prepend_errors(acc, []), do: acc
+  defp prepend_errors([], items), do: items
+  defp prepend_errors(acc, items), do: items ++ acc
 
   defp check(ok, path, code \\ :invalid_value)
   defp check(true, _, _), do: []

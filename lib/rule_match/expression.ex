@@ -9,6 +9,12 @@ defmodule RuleMatch.Expression do
       function_exported?(Predicated, :evaluate, 3) and Code.ensure_loaded?(Predicated.Program)
   end
 
+  @doc false
+  def formulas_available? do
+    available?() and
+      match?({:ok, _}, compile("1 + 1", 2, %{inputs: %{}, functions: []}, :integer))
+  end
+
   def compile(source, version, contract, expect \\ :boolean) do
     cond do
       not available?() ->
@@ -25,10 +31,42 @@ defmodule RuleMatch.Expression do
 
       true ->
         Predicated.compile(source,
-          fields: Map.filter(contract.inputs, fn {_, type} -> typed?(type) end),
+          fields: typed_fields(contract.inputs),
           expect: expect,
           version: version,
           functions: contract.functions
+        )
+    end
+  end
+
+  @doc false
+  def typed_fields(:any), do: :any
+
+  def typed_fields(inputs) when is_map(inputs) do
+    Map.filter(inputs, fn {_, type} -> typed?(type) end)
+  end
+
+  @doc false
+  def compile_prepared(source, version, fields, functions, expect, available?) do
+    cond do
+      not available? ->
+        failure(:predicated_unavailable)
+
+      not is_binary(source) ->
+        failure(:invalid_source)
+
+      version not in [1, 2] ->
+        failure(:unsupported_version)
+
+      fields == :any ->
+        failure(:schema_required)
+
+      true ->
+        Predicated.compile(source,
+          fields: fields,
+          expect: expect,
+          version: version,
+          functions: functions
         )
     end
   end
